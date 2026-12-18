@@ -88,6 +88,38 @@ OPSET_SCENARIOS = [
 ]
 
 
+def test_quantize_only_removes_registered_copies(tmp_path, monkeypatch):
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    model, _ = _make_guard_models()
+    model.ir_version = 10
+    model.opset_import[0].version = 17
+    source = tmp_path / "input.pb"
+    onnx.save(model, source)
+    sibling = tmp_path / "input_opset19.onnx"
+    sibling.write_bytes(b"previous model")
+    probe = tmp_path / "probe.onnx"
+    weights = tmp_path / "probe.onnx_data"
+    unrelated = tmp_path / "probe.onnx_data_data"
+    unrelated.write_bytes(b"other model's weights")
+
+    def calibrate(**kwargs):
+        probe.write_bytes(b"probe")
+        weights.write_bytes(b"probe weights")
+        kwargs["intermediate_generated_files"].extend([str(probe), str(weights)])
+        return onnx.load(kwargs["onnx_path"])
+
+    monkeypatch.setattr(quantize_module, "quantize_int8", calibrate)
+    output = tmp_path / "result.onnx"
+    quantize_module.quantize(
+        str(source), output_path=str(output), calibration_eps=["cpu"], use_external_data_format=True
+    )
+    assert unrelated.read_bytes() == b"other model's weights"
+    assert sibling.read_bytes() == b"previous model"
+    assert not probe.exists() and not weights.exists()
+    onnx.checker.check_model(str(output))
+
+
 def test_quantize_rejects_trt_plugins_with_trt_rtx_abi():
     with pytest.raises(
         ValueError,
@@ -371,6 +403,7 @@ def test_quantize_infers_input_profiles_after_ep_support_update(monkeypatch, tmp
         opset,
         allow_cpu_fallback=False,
         loader_files=None,
+        intermediate_generated_files=None,
     ):
         return onnx_path, object(), [], True, False, False, {}, {}, False
 

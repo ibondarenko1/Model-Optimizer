@@ -873,7 +873,13 @@ def get_variable_inputs(node: Node) -> list[Variable]:
     return var_inputs
 
 
-def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: bool = False):
+def save_onnx(
+    model: onnx.ModelProto,
+    onnx_path: str,
+    save_as_external_data: bool = False,
+    *,
+    _reserved_sidecar: bool = False,
+):
     """Save an ONNX model to given path. If a model is larger than 2GB, will save with external data."""
     size_threshold = 2 * (1024**3)  # 2GB
     if not save_as_external_data:
@@ -907,7 +913,11 @@ def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: boo
             == os.path.realpath(external_data_path)
             for tensor in onnx.external_data_helper._get_all_tensors(model)
         )
-        if os.path.exists(external_data_path) and not sidecar_is_referenced:
+        if (
+            os.path.exists(external_data_path)
+            and not sidecar_is_referenced
+            and not _reserved_sidecar
+        ):
             logger.warning(f"Removing existing external data file: {external_data_path}")
             os.remove(external_data_path)
 
@@ -938,27 +948,63 @@ def save_intermediate_onnx(
     """
     stem, ext = os.path.splitext(onnx_path)
     path, n = onnx_path, 0
+
+    def reserve(candidate: str) -> tuple[int, int]:
+        fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            stat = os.fstat(fd)
+            return stat.st_dev, stat.st_ino
+        finally:
+            os.close(fd)
+
+    def remove_if_owned(candidate: str, owner: tuple[int, int]) -> None:
+        if not is_owned(candidate, owner):
+            return
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(candidate)
+
+    def is_owned(candidate: str, owner: tuple[int, int]) -> bool:
+        try:
+            stat = os.stat(candidate)
+        except FileNotFoundError:
+            return False
+        return (stat.st_dev, stat.st_ino) == owner
+
     while True:
-        if not os.path.lexists(path + "_data"):
-            try:
-                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                break
-            except FileExistsError:
-                pass
+        owned: dict[str, tuple[int, int]] = {}
+        try:
+            owned[path] = reserve(path)
+            owned[path + "_data"] = reserve(path + "_data")
+            break
+        except FileExistsError:
+            for candidate, owner in owned.items():
+                remove_if_owned(candidate, owner)
+        except BaseException:
+            for candidate, owner in owned.items():
+                remove_if_owned(candidate, owner)
+            raise
         n += 1
         path = f"{stem}_{n}{ext}"
     try:
-        save_onnx(model, path, save_as_external_data)
+        save_onnx(
+            model,
+            path,
+            save_as_external_data,
+            _reserved_sidecar=True,
+        )
     except BaseException:
-        # The model name was reserved above and its companion did not exist.
-        for partial in (path, path + "_data"):
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(partial)
+        for candidate, owner in owned.items():
+            remove_if_owned(candidate, owner)
         raise
+
+    sidecar = path + "_data"
+    if os.path.isfile(sidecar):
+        if os.path.getsize(sidecar) == 0:
+            remove_if_owned(sidecar, owned[sidecar])
     if intermediate_files is not None:
         intermediate_files.append(path)
-        if os.path.isfile(path + "_data"):
-            intermediate_files.append(path + "_data")
+        if os.path.isfile(sidecar) and is_owned(sidecar, owned[sidecar]):
+            intermediate_files.append(sidecar)
     return path
 
 

@@ -82,6 +82,7 @@ from modelopt.onnx.utils import (
     duplicate_shared_constants,
     get_opset_version,
     name_onnx_nodes,
+    save_intermediate_onnx,
     save_onnx,
 )
 
@@ -160,9 +161,11 @@ def _preprocess_onnx(
     opset: int | None = None,
     allow_cpu_fallback: bool = False,
     loader_files: list[str] | None = None,
+    intermediate_generated_files: list[str] | None = None,
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
-    intermediate_generated_files = []
+    if intermediate_generated_files is None:
+        intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
@@ -180,17 +183,23 @@ def _preprocess_onnx(
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
-        onnx_path = os.path.join(output_dir, f"{model_name}_reconciled.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
-        intermediate_generated_files.append(onnx_path)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_reconciled.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
 
     if has_custom_op:
-        onnx_path = os.path.join(output_dir, f"{model_name}_ort_support.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_ort_support.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(
             f"Model with custom ops is saved to {onnx_path}. Model contains custom ops: {custom_ops}"
         )
-        intermediate_generated_files.append(onnx_path)
     elif platform.system() != "Windows":
         logger.info(
             "No custom ops found. If that's not correct, please make sure that the 'tensorrt' python package"
@@ -250,30 +259,39 @@ def _preprocess_onnx(
                     new_opset_imports.append(onnx.helper.make_opsetid(domain, version))
             onnx_model.ClearField("opset_import")
             onnx_model.opset_import.extend(new_opset_imports)
-        onnx_path = os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(f"Model is cloned to {onnx_path} with opset_version {target_opset}")
-        intermediate_generated_files.append(onnx_path)
 
     # Simplify model if requested
     if simplify:
         logger.info("Attempting to simplify model")
         try:
             model_simp = onnxslim.slim(onnx_model, skip_fusion_patterns=["FusionGemm"])
+        except Exception as e:
+            logger.warning(
+                f"Simplification of {onnx_path} failed with error: {e}. Will use the original model"
+            )
+        else:
             if model_simp:
+                # Publish the new graph and its path together. A failed write
+                # must reach the staging retry, not the simplifier fallback.
+                onnx_path = save_intermediate_onnx(
+                    model_simp,
+                    os.path.join(output_dir, f"{model_name}_simp.onnx"),
+                    use_external_data_format,
+                    intermediate_generated_files,
+                )
                 onnx_model = model_simp
-                onnx_path = os.path.join(output_dir, f"{model_name}_simp.onnx")
-                save_onnx(onnx_model, onnx_path, use_external_data_format)
-                intermediate_generated_files.append(onnx_path)
                 logger.info(f"Simplified model was validated and saved in {onnx_path}")
             else:
                 logger.warning(
                     "Simplified ONNX model could not be validated. Will use the original model"
                 )
-        except Exception as e:
-            logger.warning(
-                f"Simplification of {onnx_path} failed with error: {e}. Will use the original model"
-            )
 
     # Check if data-dependent shape ops are present in the model
     graph = gs.import_onnx(onnx_model)
@@ -293,10 +311,13 @@ def _preprocess_onnx(
         )  # FasterViT-0, eef
 
     if is_named or is_duplicated_constant:
-        onnx_path = os.path.join(output_dir, f"{model_name}_named.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_named.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(f"Model is cloned to {onnx_path} after naming the nodes")
-        intermediate_generated_files.append(onnx_path)
 
     # If custom op precisions are given, add Cast or Q/DQ where appropriate.
     custom_ops_to_cast = {}
@@ -307,10 +328,13 @@ def _preprocess_onnx(
         )
         if custom_ops_to_cast.get("fp16", {}):
             onnx_model = cast_custom_ops(onnx_model, custom_ops_to_cast["fp16"])
-            onnx_path = os.path.join(output_dir, f"{model_name}_castFP16.onnx")
-            save_onnx(onnx_model, onnx_path, use_external_data_format)
+            onnx_path = save_intermediate_onnx(
+                onnx_model,
+                os.path.join(output_dir, f"{model_name}_castFP16.onnx"),
+                use_external_data_format,
+                intermediate_generated_files,
+            )
             logger.info(f"Model is cloned to {onnx_path} after casting tensors to FP16")
-            intermediate_generated_files.append(onnx_path)
 
     return (
         onnx_path,
@@ -815,6 +839,7 @@ def quantize(
             opset,
             allow_cpu_fallback=allow_cpu_fallback,
             loader_files=loader_files,
+            intermediate_generated_files=intermediate_generated_files,
         )
         if autotune and _has_qdq_site(onnx_model):
             raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
@@ -1001,36 +1026,29 @@ def quantize(
 
             graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
             _run_with_autotune_cleanup(autotune_context, print_stat, graph)
-            _run_with_autotune_cleanup(
-                autotune_context, save_onnx, onnx_model, output_path, use_external_data_format
-            )
-            if autotune_context is not None and not _has_qdq_site(onnx_model):
-                logger.info(f"Autotune high-precision ONNX model is saved as {output_path}")
-            else:
-                logger.info(f"Quantized onnx model is saved as {output_path}")
-
-        if autotune_context is not None:
-            autotune_context.cleanup()
     finally:
-        if loader_files and not keep_intermediate_files:
-            private_dir = os.path.dirname(loader_files[0])
-            # Graph selection can add an extended model and its weights next to the copy.
+        if not keep_intermediate_files:
+            # Release disk space before publishing the result. Each producer
+            # registers its own weights. Never infer a second sidecar name.
             for path in loader_files + intermediate_generated_files:
-                if os.path.dirname(path) == private_dir:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(path)
-            # Never remove unregistered files that arrived during calibration.
-            with contextlib.suppress(OSError):
-                os.rmdir(private_dir)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+            if loader_files:
+                # Never remove unregistered files that arrived during calibration.
+                with contextlib.suppress(OSError):
+                    os.rmdir(os.path.dirname(loader_files[0]))
 
-    # Check if intermediate files should be deleted
-    if not keep_intermediate_files:
-        logger.info("Cleaning up intermediate files")
-        for file in intermediate_generated_files:
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+    if onnx_model:
+        _run_with_autotune_cleanup(
+            autotune_context, save_onnx, onnx_model, output_path, use_external_data_format
+        )
+        if autotune_context is not None and not _has_qdq_site(onnx_model):
+            logger.info(f"Autotune high-precision ONNX model is saved as {output_path}")
+        else:
+            logger.info(f"Quantized onnx model is saved as {output_path}")
+
+    if autotune_context is not None:
+        autotune_context.cleanup()
 
     # Check if the quantized model is valid
     try:
