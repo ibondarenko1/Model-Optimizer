@@ -234,8 +234,12 @@ def make_speculative_data_module(
             answer_only_loss=answer_only_loss,
             tokenizer=tokenizer,
             aux_hidden_states_optional=aux_hidden_states_optional,
+            feature_key_mapping=data_args.offline_feature_key_mapping,
         )
-        data_collator = EagleOfflineDataCollator(train_len=train_len)
+        data_collator = EagleOfflineDataCollator(
+            train_len=train_len,
+            feature_keys=tuple(train_dataset.feature_key_mapping.values()),
+        )
 
     module = {"train_dataset": train_dataset, "data_collator": data_collator}
     if eval_dataset is not None:
@@ -412,6 +416,30 @@ class LoRAWarmupCallback(TrainerCallback):
                     f"Step {state.global_step}: LoRA warmup complete, enabling co-training."
                 )
             self._activated = True
+        return control
+
+
+class StopAtStepCallback(TrainerCallback):
+    """Stop and save at ``stop_step``; ``max_steps`` still sets the learning-rate schedule."""
+
+    def __init__(self, stop_step: int):
+        self.stop_step = stop_step
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        """Refuse a stop step outside (resumed step, max_steps]."""
+        if not state.global_step < self.stop_step <= state.max_steps:
+            raise ValueError(
+                f"training.stop_step {self.stop_step} must lie after the step training starts "
+                f"from ({state.global_step}) and at most at max_steps ({state.max_steps})."
+            )
+        return control
+
+    def on_step_end(self, args, state, control, **kwargs):
+        """End training at ``stop_step`` with a checkpoint, as at the end of the schedule."""
+        if state.global_step >= self.stop_step:
+            control.should_training_stop = True
+            if args.save_strategy != "no":
+                control.should_save = True
         return control
 
 

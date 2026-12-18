@@ -20,6 +20,7 @@ import itertools
 import json
 import os
 
+import numpy as np
 import torch
 import transformers
 from datasets import load_dataset
@@ -101,6 +102,61 @@ class ShardedDataset(torch.utils.data.Dataset):
             self._stream_iterator = itertools.cycle(self._stream_samples)
         else:
             self._raw_samples = shard
+
+
+class LengthWeightedRandomSampler(torch.utils.data.Sampler):
+    """Draws dataset indices with replacement, each with probability proportional to its length.
+
+    When every drawn item yields a fixed amount of training signal, for example a fixed number of
+    anchors, uniform sampling over-trains the tokens of short items; weighting by length makes every
+    token position equally likely. Items of length 0 are never drawn.
+
+    Epoch ``e``'s draws depend only on ``(seed, e)``: every process yields the same sequence for
+    accelerate to shard, and a resumed run replays its epoch. With several processes, accelerate
+    does not pass set_epoch on to the sampler in the epoch a resumed run skips into, so a run that
+    resumes should get one epoch, ``num_samples`` draws, for its whole length; a longer epoch only
+    appends draws. With ``with_draw_ids``, each index comes as
+    ``(index, draw_id)``, numbering the draws across epochs, for datasets that derive per-draw
+    randomness from it.
+    """
+
+    def __init__(
+        self,
+        lengths,
+        num_samples: int | None = None,
+        seed: int = 0,
+        with_draw_ids: bool = False,
+    ):
+        """Weigh each dataset item by its ``lengths`` entry; an epoch has ``num_samples`` draws."""
+        lengths = np.asarray(lengths, dtype=np.float64)
+        if lengths.ndim != 1 or not np.isfinite(lengths).all() or (lengths < 0).any():
+            raise ValueError("lengths must be a 1-D array of finite, non-negative values.")
+        if not lengths.sum() > 0:
+            raise ValueError("lengths has no positive value: there is nothing to draw.")
+        num_samples = len(lengths) if num_samples is None else num_samples
+        if num_samples <= 0:
+            raise ValueError(f"num_samples must be positive, got {num_samples}.")
+        self.probabilities = lengths / lengths.sum()
+        self.num_samples = num_samples
+        self.seed = seed
+        self.with_draw_ids = with_draw_ids
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """Select the epoch whose draws iteration yields; the HF Trainer calls this every epoch."""
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __iter__(self):
+        rng = np.random.default_rng([self.seed, self.epoch])
+        draws = rng.choice(len(self.probabilities), size=self.num_samples, p=self.probabilities)
+        indices = draws.tolist()
+        if not self.with_draw_ids:
+            return iter(indices)
+        first = self.epoch * self.num_samples
+        return iter(zip(indices, range(first, first + self.num_samples)))
 
 
 class LanguageDataCollator:
@@ -539,6 +595,22 @@ class VisionLanguageDataCollator(LanguageDataCollator):
 
         return assistant_masks
 
+    @staticmethod
+    def _move_padding_right(tokenized_messages):
+        """Move each left-padded row's padding to its end, as _pad_sequence_tensors pads."""
+        attention_mask = tokenized_messages.get("attention_mask")
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+            return tokenized_messages
+        pad_counts = (attention_mask == 0).sum(dim=1).tolist()
+        if not any(pad_counts):
+            return tokenized_messages
+        for key, value in tokenized_messages.items():
+            if isinstance(value, torch.Tensor) and value.shape == attention_mask.shape:
+                tokenized_messages[key] = torch.stack(
+                    [row.roll(-pad) for row, pad in zip(value, pad_counts)]
+                )
+        return tokenized_messages
+
     def _pad_sequence_tensors(self, tokenized_messages):
         """Pad processor outputs to the fixed DFlash training sequence length."""
         if self.train_len is None:
@@ -636,9 +708,14 @@ class VisionLanguageDataCollator(LanguageDataCollator):
             tokenize=True,
             return_tensors="pt",
             return_dict=True,
+            # Pad to the batch's longest row so unequal rows stack into one tensor. Pad on the
+            # left: Hugging Face's generation-tag mask bisects each row's token offsets, and
+            # right padding appends (0, 0) offsets that unsort them and empty the mask.
+            processor_kwargs={"padding": True, "padding_side": "left"},
             add_generation_prompt=self.add_generation_prompt,
             return_assistant_tokens_mask=self.answer_only_loss and not derive_masks_from_markers,
         )
+        tokenized_messages = self._move_padding_right(tokenized_messages)
         tokenized_messages = self._pad_sequence_tensors(tokenized_messages)
         if self.answer_only_loss and derive_masks_from_markers:
             tokenized_messages["assistant_masks"] = self._build_assistant_masks(tokenized_messages)

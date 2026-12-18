@@ -15,11 +15,8 @@
 
 """This module contains TensorRT utils."""
 
-import contextlib
 import copy
 import ctypes
-import errno
-import filecmp
 import os
 import platform
 import tempfile
@@ -27,7 +24,6 @@ import tempfile
 import lief
 import onnx
 import onnx_graphsurgeon as gs
-from google.protobuf.message import DecodeError
 
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
@@ -36,7 +32,7 @@ from modelopt.onnx.utils import (
     get_tensor_by_name,
     parse_shapes_spec,
     register_simplified_layer_norm_schema,
-    save_intermediate_onnx,
+    save_onnx,
 )
 
 try:
@@ -147,22 +143,10 @@ def _requires_file_backed_parse(model: onnx.ModelProto) -> bool:
         return True
 
 
-def _model_scratch(prefix: str, parent: str | None) -> tempfile.TemporaryDirectory:
-    """Retry directory allocation on the system volume if the preferred one is full."""
-    try:
-        return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
-    except OSError:
-        if parent is None:
-            raise
-        return tempfile.TemporaryDirectory(prefix=prefix)
-
-
 def get_custom_layers(
     onnx_path: str | onnx.ModelProto,
     trt_plugins: list[str] | None,
     strongly_typed: bool = False,
-    *,
-    temporary_dir: str | None = None,
 ) -> tuple[list[str], dict]:
     """Gets custom layers in ONNX model.
 
@@ -170,7 +154,6 @@ def get_custom_layers(
         onnx_path: Path or ModelProto of the input ONNX model.
         trt_plugins: list with paths to custom TensorRT plugins.
         strongly_typed: Boolean indicating whether to run TensorRT inference in stronglyTyped mode or not.
-        temporary_dir: Preferred parent for file-backed inspection of a large in-memory model.
 
     Returns:
         List of custom layers.
@@ -221,7 +204,7 @@ def get_custom_layers(
     if isinstance(onnx_path, str):
         parse_ok = parser.parse_from_file(onnx_path)
     elif _requires_file_backed_parse(onnx_path):
-        with _model_scratch("modelopt_trt_", temporary_dir) as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="modelopt_trt_") as tmpdir:
             model_path = os.path.join(tmpdir, "model.onnx")
             # Deep-copy so externalization doesn't strip weights from the caller's model.
             model_copy = copy.deepcopy(onnx_path)
@@ -230,7 +213,7 @@ def get_custom_layers(
                 model_path,
                 save_as_external_data=True,
                 all_tensors_to_one_file=True,
-                location=f"{os.path.basename(tmpdir)}.data",
+                location="model.data",
                 size_threshold=0,
             )
             parse_ok = parser.parse_from_file(model_path)
@@ -407,7 +390,6 @@ def _load_onnx_model(
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
     allow_cpu_fallback: bool = False,
-    intermediate_dir: str | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
     """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
@@ -422,53 +404,11 @@ def _load_onnx_model(
     # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
     register_simplified_layer_norm_schema()
 
-    # Path-based inference supports large models. Its default destination is the
-    # source itself, so write elsewhere and resolve relative weights at the source.
-    source_dir = os.path.realpath(os.path.dirname(onnx_path) or os.curdir)
-    inference_dir = intermediate_dir
-    if inference_dir is None and os.access(source_dir, os.W_OK):
-        inference_dir = source_dir
+    # Infer shapes
+    onnx.shape_inference.infer_shapes_path(onnx_path)
 
-    onnx_model: onnx.ModelProto
-    while True:
-        with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
-            parent = os.path.dirname(tmp_dir)
-            inferred_path = os.path.join(tmp_dir, "inferred.onnx")
-            try:
-                # Reserve the output here so a native stream failure cannot
-                # hide ENOSPC or EDQUOT behind a later FileNotFoundError.
-                with open(inferred_path, "xb"):
-                    pass
-                onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
-            except OSError as exc:
-                # Standalone inference may run out of space after directory creation.
-                # Quantize already retries the entire preprocessing step.
-                if (
-                    intermediate_dir is not None
-                    or inference_dir != parent
-                    or exc.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
-                ):
-                    raise
-                inference_dir = None
-                continue
-            try:
-                onnx_model = onnx.load(inferred_path, load_external_data=False)
-                if not onnx_model.HasField("graph"):
-                    raise DecodeError("Shape inference wrote an incomplete model")
-            except DecodeError:
-                # Some native writers return normally after a short write.
-                # Only retry the generated file, never a source parsing error.
-                if inference_dir != parent:
-                    raise
-                inference_dir = None
-                continue
-            inference_dir = parent
-            # ORT can write sibling files next to the model it receives.
-            inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
-            needs_copy = intermediate_dir is not None or inferred_changed
-            break
-    onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
-
+    # Load the model and weights
+    onnx_model = onnx.load(onnx_path, load_external_data=True)
     if not use_external_data_format:
         try:
             model_size = onnx_model.ByteSize()
@@ -488,7 +428,7 @@ def _load_onnx_model(
 
     # If inputs are dynamic and override shapes are given, set them as static
     dynamic_inputs = get_dynamic_graph_inputs(onnx_model)
-    shapes_overridden = False
+    static_shaped_onnx_path = None
     if len(dynamic_inputs) > 0:
         input_names = [inp.name for inp in dynamic_inputs]
         logger.info(f"Model has dynamic inputs: {input_names}")
@@ -496,10 +436,7 @@ def _load_onnx_model(
         if override_shapes:
             override_shapes_arr = parse_shapes_spec(override_shapes)
             for graph_input in onnx_model.graph.input:
-                if (
-                    graph_input.name not in input_names
-                    or graph_input.name not in override_shapes_arr
-                ):
+                if graph_input.name not in input_names:
                     continue
                 inp_shapes = override_shapes_arr[graph_input.name]
                 logger.info(f"Setting '{graph_input.name}' shape to {inp_shapes}")
@@ -508,18 +445,19 @@ def _load_onnx_model(
                 ):
                     if not d.dim_value:
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
-                        shapes_overridden = True
+
+            static_shaped_onnx_path = onnx_path.replace(".onnx", "_static.onnx")
+            save_onnx(onnx_model, static_shaped_onnx_path, use_external_data_format)
+            if intermediate_generated_files is not None:
+                intermediate_generated_files.append(static_shaped_onnx_path)
 
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
         try:
-            if shapes_overridden or inferred_changed:
-                custom_layers, all_tensor_info = get_custom_layers(
-                    onnx_model, trt_plugins, temporary_dir=inference_dir
-                )
-            else:
-                custom_layers, all_tensor_info = get_custom_layers(onnx_path, trt_plugins)
+            custom_layers, all_tensor_info = get_custom_layers(
+                static_shaped_onnx_path or onnx_path, trt_plugins
+            )
         except _TensorRTUnavailableError as e:
             if not allow_cpu_fallback or trt_plugins is not None:
                 raise
@@ -546,51 +484,33 @@ def _load_onnx_model(
     graph.toposort()
     onnx_model = export_onnx(graph)
 
-    # Save only after TensorRT has supplied any missing type and shape metadata.
-    suffix = "_static" if shapes_overridden else ""
+    # Enforce IR version = 10
+    ir_version_onnx_path = None
     if onnx_model.ir_version > MAX_IR_VERSION:
         onnx_model.ir_version = MAX_IR_VERSION
-        suffix += f"_ir{MAX_IR_VERSION}"
+        ir_version_onnx_path = (
+            static_shaped_onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
+            if static_shaped_onnx_path
+            else onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
+        )
+        save_onnx(onnx_model, ir_version_onnx_path, use_external_data_format)
+        if intermediate_generated_files is not None:
+            intermediate_generated_files.append(ir_version_onnx_path)
 
-    loaded_path = onnx_path
-    generated: list[str] = []
-    private_dir = None
-    try:
-        if suffix or needs_copy or has_custom_op:
-            if intermediate_dir is None:
-                # A standalone caller needs the returned model after this call.
-                # Isolate the whole set, including any late-created weight file.
-                try:
-                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_", dir=inference_dir)
-                except OSError:
-                    if inference_dir == tempfile.gettempdir():
-                        raise
-                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
-                intermediate_dir = private_dir
-            stem = os.path.splitext(os.path.basename(onnx_path))[0]
-            loaded_path = save_intermediate_onnx(
-                onnx_model,
-                os.path.join(intermediate_dir, f"{stem}{suffix or '_inferred'}.onnx"),
-                use_external_data_format,
-                generated,
-            )
-        onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
-    except BaseException:
-        for path in generated:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(path)
-        if private_dir is not None:
-            with contextlib.suppress(OSError):
-                os.rmdir(private_dir)
-        raise
-    if intermediate_generated_files is not None:
-        intermediate_generated_files.extend(generated)
+    # Check that the model is valid
+    if use_external_data_format:
+        # For large models, use the file path to avoid protobuf size limitation
+        model_path_to_check = ir_version_onnx_path or static_shaped_onnx_path or onnx_path
+        onnx.checker.check_model(model_path_to_check)
+    else:
+        # For smaller models, checking the model object is fine
+        onnx.checker.check_model(onnx_model)
 
     return (
         onnx_model,
         has_custom_op,
         custom_ops,
-        loaded_path,
+        ir_version_onnx_path or static_shaped_onnx_path or onnx_path,
         use_external_data_format,
         trt_unavailable,
     )
@@ -616,8 +536,7 @@ def load_onnx_model(
         Loaded ONNX model supported by ORT.
         Boolean indicating whether the model has custom ops or not.
         List of custom ops in the ONNX model.
-        Model path including inferred shapes. If the path differs from the input,
-        the caller owns the generated directory and any weights in it.
+        Path to new intermediary ONNX model.
         Boolean indicating whether we should use external data format for the intermediate and quantized models.
     """
     onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format, _ = (
