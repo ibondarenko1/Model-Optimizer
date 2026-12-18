@@ -17,6 +17,7 @@
 
 import copy
 import ctypes
+import filecmp
 import os
 import platform
 import tempfile
@@ -390,6 +391,7 @@ def _load_onnx_model(
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
     allow_cpu_fallback: bool = False,
+    intermediate_dir: str | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
     """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
@@ -404,17 +406,23 @@ def _load_onnx_model(
     # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
     register_simplified_layer_norm_schema()
 
-    # With no destination, infer_shapes_path rewrites the input. Keep the inferred
-    # copy beside it so relative paths to external weights still resolve.
-    with tempfile.NamedTemporaryFile(
-        dir=os.path.dirname(onnx_path), suffix=".onnx", delete=False
-    ) as tmp:
-        inferred_path = tmp.name
-    try:
+    # Path-based inference supports large models. Its default destination is the
+    # source itself, so write elsewhere and resolve relative weights at the source.
+    source_dir = os.path.dirname(os.path.abspath(onnx_path))
+    with tempfile.TemporaryDirectory(prefix="modelopt_infer_") as tmp_dir:
+        inferred_path = os.path.join(tmp_dir, "inferred.onnx")
         onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
-        onnx_model = onnx.load(inferred_path, load_external_data=True)
-    finally:
-        os.remove(inferred_path)
+        onnx_model = onnx.load(inferred_path, load_external_data=False)
+        # ORT can write sibling files next to the model it receives. Quantization
+        # must use its workspace even if inference did not change the graph.
+        needs_copy = intermediate_dir is not None or not filecmp.cmp(
+            onnx_path, inferred_path, shallow=False
+        )
+    onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
+
+    if intermediate_dir is None:
+        intermediate_dir = source_dir if os.access(source_dir, os.W_OK) else tempfile.gettempdir()
+    stem = os.path.join(intermediate_dir, os.path.splitext(os.path.basename(onnx_path))[0])
 
     if not use_external_data_format:
         try:
@@ -455,7 +463,7 @@ def _load_onnx_model(
 
             static_shaped_onnx_path = save_intermediate_onnx(
                 onnx_model,
-                os.path.splitext(onnx_path)[0] + "_static.onnx",
+                stem + "_static.onnx",
                 use_external_data_format,
                 intermediate_generated_files,
             )
@@ -465,7 +473,8 @@ def _load_onnx_model(
         # `trt.plugins to the ONNX graph.
         try:
             custom_layers, all_tensor_info = get_custom_layers(
-                static_shaped_onnx_path or onnx_path, trt_plugins
+                static_shaped_onnx_path or (onnx_model if needs_copy else onnx_path),
+                trt_plugins,
             )
         except _TensorRTUnavailableError as e:
             if not allow_cpu_fallback or trt_plugins is not None:
@@ -499,25 +508,30 @@ def _load_onnx_model(
         onnx_model.ir_version = MAX_IR_VERSION
         ir_version_onnx_path = save_intermediate_onnx(
             onnx_model,
-            os.path.splitext(static_shaped_onnx_path or onnx_path)[0] + f"_ir{MAX_IR_VERSION}.onnx",
+            (os.path.splitext(static_shaped_onnx_path)[0] if static_shaped_onnx_path else stem)
+            + f"_ir{MAX_IR_VERSION}.onnx",
             use_external_data_format,
             intermediate_generated_files,
         )
 
-    # Check that the model is valid
-    if use_external_data_format:
-        # For large models, use the file path to avoid protobuf size limitation
-        model_path_to_check = ir_version_onnx_path or static_shaped_onnx_path or onnx_path
-        onnx.checker.check_model(model_path_to_check)
-    else:
-        # For smaller models, checking the model object is fine
-        onnx.checker.check_model(onnx_model)
+    # Path consumers (including the large-model checker) need the same inferred
+    # shapes as in-memory consumers after the temporary inference file is gone.
+    loaded_path = ir_version_onnx_path or static_shaped_onnx_path
+    if not loaded_path and needs_copy:
+        loaded_path = save_intermediate_onnx(
+            onnx_model,
+            stem + "_inferred.onnx",
+            use_external_data_format,
+            intermediate_generated_files,
+        )
+    loaded_path = loaded_path or onnx_path
+    onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
 
     return (
         onnx_model,
         has_custom_op,
         custom_ops,
-        ir_version_onnx_path or static_shaped_onnx_path or onnx_path,
+        loaded_path,
         use_external_data_format,
         trt_unavailable,
     )
@@ -543,7 +557,7 @@ def load_onnx_model(
         Loaded ONNX model supported by ORT.
         Boolean indicating whether the model has custom ops or not.
         List of custom ops in the ONNX model.
-        Path to new intermediary ONNX model.
+        Model path including inferred shapes. The caller owns any generated copies.
         Boolean indicating whether we should use external data format for the intermediate and quantized models.
     """
     onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format, _ = (
