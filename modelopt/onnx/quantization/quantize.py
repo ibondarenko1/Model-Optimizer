@@ -35,6 +35,7 @@ import copy
 import math
 import os
 import platform
+import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -46,6 +47,7 @@ import onnx
 import onnx.onnx_cpp2py_export.checker as C
 import onnx_graphsurgeon as gs
 import onnxslim
+from filelock import FileLock, Timeout
 from onnxruntime.quantization.calibrate import CalibrationDataReader
 
 from modelopt.onnx.logging_config import configure_logging, logger
@@ -484,21 +486,60 @@ def _apply_autotune_final_guard(
     return candidate_model if keep_candidate else baseline_model
 
 
+_WORKSPACE_PREFIX = "modelopt_quantize_"
+_WORKSPACE_LOCK = ".modelopt-quantization.lock"
+
+
+def _retain_intermediates(work: Path, destination: Path) -> None:
+    """Export completed files together so relative weight paths stay valid."""
+    files = [p for p in work.iterdir() if p.name != _WORKSPACE_LOCK and p.is_file()]
+    # Never replace an existing file, including the requested output. Keep the
+    # complete set together in a separate directory if any basename is occupied.
+    if any(os.path.lexists(destination / p.name) for p in files):
+        destination = Path(tempfile.mkdtemp(prefix="modelopt_intermediates_", dir=destination))
+        logger.info(f"Retaining intermediate models in {destination}")
+    for src in sorted(files, key=lambda p: p.suffix == ".onnx"):
+        dst = destination / src.name
+        try:
+            # The workspace is on the destination filesystem and is removed on exit.
+            os.link(src, dst)
+        except FileExistsError:
+            raise
+        except OSError:
+            # Some filesystems do not support hard links.
+            with src.open("rb") as source, dst.open("xb") as target:
+                shutil.copyfileobj(source, target)
+
+
 @contextmanager
 def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
-    """Keep disposable models separate from published files, including nested calls."""
-    marker = ".modelopt-quantization-workspace"
-    destination = Path(output_path).resolve()
-    if any((parent / marker).is_file() for parent in destination.parents):
-        raise ValueError("Cannot publish a model inside a temporary quantization workspace")
-    if keep:
-        yield os.path.dirname(os.path.abspath(output_path))
-        return
+    """Keep every live intermediate private, even when copies will be retained."""
+    output = Path(output_path)
+    destination = output.parent.resolve()
+    # A symlink can put the model and its weights in different directories.
+    for parent in {
+        destination,
+        output.resolve().parent,
+        Path(output_path + "_data").resolve().parent,
+    }:
+        lock = parent / _WORKSPACE_LOCK
+        if parent.name.startswith(_WORKSPACE_PREFIX) and lock.is_file():
+            try:
+                with FileLock(lock, timeout=0):
+                    pass  # An abandoned workspace has no active owner.
+            except Timeout as exc:
+                raise ValueError(
+                    "Cannot publish a model inside an active quantization workspace"
+                ) from exc
 
-    with tempfile.TemporaryDirectory(prefix="modelopt_quantize_") as directory:
-        # A second process can also see a scratch path and try to publish there.
-        Path(directory, marker).touch()
-        yield directory
+    with tempfile.TemporaryDirectory(
+        prefix=_WORKSPACE_PREFIX, dir=destination if keep else None
+    ) as directory:
+        work = Path(directory)
+        with FileLock(work / _WORKSPACE_LOCK):
+            yield directory
+            if keep:
+                _retain_intermediates(work, destination)
 
 
 def quantize(
@@ -604,10 +645,12 @@ def quantize(
         use_external_data_format:
             If True, separate data path will be used to store the weights of the quantized model.
         keep_intermediate_files:
-            If True, keep all intermediate files generated during the ONNX model's conversion/calibration.
+            If True, retain intermediate files after conversion. If names collide,
+            the complete set is placed in a separate directory beside the output.
         output_path:
             Output filename to save the quantized ONNX model.
-            If None, save in the same directory as the original ONNX model with .quant suffix.
+            If None, save beside the input with a .quant suffix. For a read-only input
+            directory, the log identifies a private writable directory for the result.
         log_level:
             Log level. One of 'DEBUG', 'INFO', 'WARNING', 'ERROR'.
         log_file:
@@ -767,17 +810,19 @@ def quantize(
         )
 
     assert onnx_path.endswith((".onnx", ".pb"))
-    model_name = os.path.splitext(os.path.basename(onnx_path))[0]
+    onnx_path = os.path.abspath(onnx_path)
     if not output_path:
         output_dir = os.path.dirname(onnx_path)
+        if not os.access(output_dir, os.W_OK):
+            # The result must outlive the disposable quantization workspace.
+            output_dir = tempfile.mkdtemp(prefix="modelopt_output_")
+        model_name = os.path.splitext(os.path.basename(onnx_path))[0]
         output_path = os.path.join(output_dir, f"{model_name}.quant.onnx")
         logger.info(f"No output path specified, save quantized model to {output_path}")
     else:
-        if os.path.isabs(output_path):
-            output_dir = os.path.dirname(output_path)
-        else:
-            output_dir = os.path.dirname(os.path.join(os.getcwd(), output_path))
-        assert os.path.exists(output_dir), f'output directory "{output_dir}" does not exist'
+        output_path = os.path.abspath(output_path)
+        output_dir = os.path.dirname(output_path)
+        assert os.path.isdir(output_dir), f'output directory "{output_dir}" does not exist'
 
     # We need to preprocess the model with naming, weight duplication etc.
     enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
