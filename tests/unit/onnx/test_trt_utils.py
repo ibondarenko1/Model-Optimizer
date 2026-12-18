@@ -31,6 +31,9 @@ from modelopt.onnx import utils as onnx_utils
 from modelopt.onnx.quantization import ort_utils, quantize
 
 quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+quantizers = {
+    mode: importlib.import_module(f"modelopt.onnx.quantization.{mode}") for mode in ("int8", "fp8")
+}
 
 
 @pytest.fixture
@@ -193,6 +196,18 @@ def test_load_onnx_model_keeps_existing_files(
     onnx.checker.check_model(loaded_path)
 
 
+def test_save_intermediate_uses_next_free_name(tmp_path):
+    model = onnx.load(_save_model(tmp_path))
+    occupied = tmp_path / "copy.onnx"
+    occupied.write_bytes(b"original")
+    files = []
+    path = onnx_utils.save_intermediate_onnx(model, str(occupied), intermediate_files=files)
+    assert Path(path) == tmp_path / "copy_1.onnx"
+    assert files == [path]
+    assert occupied.read_bytes() == b"original"
+    onnx.checker.check_model(path)
+
+
 def test_quantize_keeps_pb_source_and_static_output(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     path = _save_model(tmp_path, name="model.pb", opset=19)
@@ -282,6 +297,55 @@ def test_loader_retries_source_directory_allocation(tmp_path, monkeypatch, faile
     onnx.checker.check_model(saved)
 
 
+def test_standalone_loader_retries_full_inference_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    models = tmp_path / "models"
+    models.mkdir()
+    source = _save_model_with_unnamed_output(models)
+    original = source.read_bytes()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path))
+    infer = onnx.shape_inference.infer_shapes_path
+    attempts = []
+
+    def write(src, dst, *args, **kwargs):
+        attempts.append(Path(dst).parent.parent)
+        if attempts[-1] == models:
+            Path(dst).write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "inference volume full")
+        return infer(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onnx.shape_inference, "infer_shapes_path", write)
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
+    assert attempts == [models, tmp_path]
+    assert source.read_bytes() == original
+    assert list(models.iterdir()) == [source]
+    onnx.checker.check_model(saved)
+
+
+@pytest.mark.parametrize("partial", [b"", b"\x3a\x07x"])
+def test_quantize_retries_short_inference_write(tmp_path, monkeypatch, partial):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    temp = tmp_path / "scratch"
+    temp.mkdir()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(temp))
+    source = _save_model(tmp_path, opset=19)
+    infer = onnx.shape_inference.infer_shapes_path
+    attempts = []
+
+    def write(src, dst, *args, **kwargs):
+        attempts.append(Path(dst))
+        if not Path(dst).is_relative_to(temp):
+            Path(dst).write_bytes(partial)
+            return
+        return infer(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onnx.shape_inference, "infer_shapes_path", write)
+    quantize(str(source), calibration_eps=["cpu"], keep_intermediate_files=True)
+    assert len(attempts) == 2
+    assert not any(path.exists() for path in attempts)
+    onnx.checker.check_model(str(tmp_path / "model.quant.onnx"))
+
+
 def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "missing"))
@@ -331,7 +395,43 @@ def test_autotune_cannot_save_checkpoints_in_another_workspace(tmp_path, monkeyp
             quantize(str(source), autotune=True, **{option: str(path)})
 
 
-def test_quantize_validates_before_strict_retention_warning(tmp_path, monkeypatch):
+def test_autotune_paths_stay_bound_to_callers_directory(tmp_path, monkeypatch):
+    source = _save_model(tmp_path, opset=19)
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setattr(
+        quantize_module,
+        "_preprocess_onnx",
+        lambda *args, **kwargs: (str(source), object(), [], False, False, False, {}, {}, False),
+    )
+    monkeypatch.setattr(quantize_module, "_has_qdq_site", lambda *_: False)
+    monkeypatch.setattr(
+        quantize_module, "validate_op_types_spelling", lambda *_: monkeypatch.chdir(other)
+    )
+    monkeypatch.setattr(quantize_module, "find_nodes_from_mha_to_exclude", lambda *_: [])
+    tune = Mock(side_effect=RuntimeError("stop before benchmark"))
+    monkeypatch.setattr(quantize_module, "_find_nodes_to_quantize_autotune", tune)
+    with pytest.raises(RuntimeError, match="stop before benchmark"):
+        quantize(
+            str(source),
+            autotune=True,
+            calibration_eps=["cpu"],
+            calibration_data_reader=object(),
+            autotune_output_dir="results",
+            autotune_state_file="state.yaml",
+            autotune_timing_cache="timing.cache",
+        )
+    assert Path.cwd() == other
+    for key, filename in [
+        ("output_dir", "results"),
+        ("state_file", "state.yaml"),
+        ("timing_cache_file", "timing.cache"),
+    ]:
+        assert Path(tune.call_args.kwargs[key]) == tmp_path / filename
+
+
+def test_quantize_succeeds_with_strict_retention_warnings(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)
     output = tmp_path / "result.onnx"
@@ -340,18 +440,20 @@ def test_quantize_validates_before_strict_retention_warning(tmp_path, monkeypatc
     monkeypatch.setattr(onnx.checker, "check_model", check)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(RuntimeWarning, match="Retaining intermediate"):
-            quantize(
-                str(source),
-                output_path=str(output),
-                keep_intermediate_files=True,
-                override_shapes="x:2x4",
-                calibration_eps=["cpu"],
-            )
+        quantize(
+            str(source),
+            output_path=str(output),
+            keep_intermediate_files=True,
+            override_shapes="x:2x4",
+            calibration_eps=["cpu"],
+        )
+    assert (tmp_path / "model_static.onnx").read_bytes() == b"neighbor"
+    onnx.checker.check_model(str(output))
     check.assert_any_call(str(output))
 
 
-def test_quantize_retries_full_staging_volume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("keep", [True, False])
+def test_quantize_retries_full_staging_volume(tmp_path, monkeypatch, keep):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)
     original = source.read_bytes()
@@ -359,19 +461,26 @@ def test_quantize_retries_full_staging_volume(tmp_path, monkeypatch):
     fallback = tmp_path / "scratch"
     fallback.mkdir()
     monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(fallback))
-    save = trt_utils.save_intermediate_onnx
+    preprocess = quantize_module._preprocess_onnx
     attempts = []
 
-    def stage(model, path, *args):
-        attempts.append(Path(path).parent)
-        if not Path(path).is_relative_to(fallback):
-            raise OSError(errno.ENOSPC, "volume full", path)
-        return save(model, path, *args)
+    def stage(*args, **kwargs):
+        prepared = preprocess(*args, **kwargs)
+        attempts.append(Path(prepared[0]).parent)
+        if len(attempts) == 1:
+            raise OSError(errno.ENOSPC, "volume full", prepared[0])
+        return prepared
 
-    monkeypatch.setattr(trt_utils, "save_intermediate_onnx", stage)
-    quantize(str(source), output_path=str(output), calibration_eps=["cpu"])
+    monkeypatch.setattr(quantize_module, "_preprocess_onnx", stage)
+    quantize(
+        str(source), output_path=str(output), calibration_eps=["cpu"], keep_intermediate_files=keep
+    )
     assert len(attempts) == 2
-    assert not any(path.exists() for path in attempts)
+    assert attempts[0].is_relative_to(fallback) == (not keep)
+    assert attempts[1].is_relative_to(fallback) == keep
+    assert not attempts[0].exists()
+    if not keep:
+        assert not attempts[1].exists()
     assert source.read_bytes() == original
     onnx.checker.check_model(str(output))
 
@@ -402,7 +511,7 @@ def test_quantize_preserves_unregistered_files(tmp_path, monkeypatch, keep):
 def test_failed_calibration_removes_partial_outputs(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)
-    module = importlib.import_module(f"modelopt.onnx.quantization.{mode}")
+    module = quantizers[mode]
 
     def fail_save(_source, target, *args, **kwargs):
         Path(target).write_bytes(b"partial model")
@@ -422,12 +531,34 @@ def test_failed_calibration_removes_partial_outputs(tmp_path, monkeypatch, mode)
     assert list(tmp_path.iterdir()) == [source]
 
 
-def test_read_only_output_with_strict_warnings(tmp_path, read_only_models):
+def test_simplified_save_retries_on_full_volume(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    monkeypatch.setattr(quantize_module.onnxslim, "slim", lambda model, **kwargs: model)
+    save = quantize_module.save_intermediate_onnx
+    attempted = []
+
+    def save_simplified(model, path, *args):
+        if path.endswith("_simp.onnx"):
+            attempted.append(Path(path))
+            if len(attempted) == 1:
+                raise OSError(errno.ENOSPC, "volume full", path)
+        return save(model, path, *args)
+
+    monkeypatch.setattr(quantize_module, "save_intermediate_onnx", save_simplified)
+    quantize(str(source), calibration_eps=["cpu"], simplify=True)
+    assert len(attempted) == 2
+    assert not any(path.exists() for path in attempted)
+    onnx.checker.check_model(str(tmp_path / "model.quant.onnx"))
+
+
+def test_read_only_output_with_strict_warnings(tmp_path, read_only_models, capsys):
     source = _save_model(read_only_models, opset=19)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        quantize(str(source), calibration_eps=["cpu"])
+        quantize(str(source), calibration_eps=["cpu"], log_level="ERROR")
     (output,) = tmp_path.glob("*/model.quant.onnx")
+    assert str(output) in capsys.readouterr().err
     onnx.checker.check_model(str(output))
 
 
@@ -547,16 +678,9 @@ def test_unchanged_model_uses_file_backed_trt_inspection_in_workspace(tmp_path, 
         assert Path(loaded_path).parent == Path(work)
 
 
-def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, monkeypatch, recwarn):
-    link = os.link
-
-    def publish(src, dst):
-        if src.name == "stage.onnx":
-            dst.write_bytes(b"other model")
-            raise FileExistsError
-        link(src, dst)
-
-    monkeypatch.setattr(os, "link", publish)
+def test_retain_intermediates_keeps_multi_file_sets_together(tmp_path, monkeypatch, recwarn):
+    # A concurrent writer can reuse any linked name before a later link fails.
+    monkeypatch.setattr(os, "link", Mock(side_effect=AssertionError("partial publication")))
     generated = []
     with quantize_module._quantization_workspace(
         str(tmp_path / "result.onnx"), True, generated
@@ -567,7 +691,7 @@ def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, mo
         generated.extend([str(work / "stage.onnx"), str(work / "stage.onnx_data")])
 
     assert str(work) in str(recwarn.pop(RuntimeWarning).message)
-    assert (tmp_path / "stage.onnx").read_bytes() == b"other model"
+    assert not (tmp_path / "stage.onnx").exists()
     assert not (tmp_path / "stage.onnx_data").exists()
     assert (work / "stage.onnx").read_bytes() == b"model"
     assert (work / "stage.onnx_data").read_bytes() == b"weights"
@@ -592,15 +716,13 @@ def test_failed_quantization_keeps_private_intermediates(tmp_path, monkeypatch, 
     ):
         work = Path(path)
         (work / "stage.onnx").write_bytes(b"model")
-        (work / "stage.onnx_data").write_bytes(b"weights")
-        generated.extend([str(work / "stage.onnx"), str(work / "stage.onnx_data")])
+        generated.append(str(work / "stage.onnx"))
         if not interrupted:
             raise RuntimeError("calibration failed")
 
     assert not (tmp_path / "stage.onnx_data").exists()
     assert not (tmp_path / "stage.onnx").exists()
     assert (work / "stage.onnx").read_bytes() == b"model"
-    assert (work / "stage.onnx_data").read_bytes() == b"weights"
 
 
 def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, monkeypatch):

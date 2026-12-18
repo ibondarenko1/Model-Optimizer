@@ -18,6 +18,7 @@
 import contextlib
 import copy
 import ctypes
+import errno
 import filecmp
 import os
 import platform
@@ -26,6 +27,7 @@ import tempfile
 import lief
 import onnx
 import onnx_graphsurgeon as gs
+from google.protobuf.message import DecodeError
 
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
@@ -426,17 +428,41 @@ def _load_onnx_model(
     inference_dir = intermediate_dir
     if inference_dir is None and os.access(source_dir, os.W_OK):
         inference_dir = source_dir
-    with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
-        # Reuse the volume that accepted the scratch directory, including
-        # when the preferred volume was writable but over quota.
-        inference_dir = os.path.dirname(tmp_dir)
-        inferred_path = os.path.join(tmp_dir, "inferred.onnx")
-        onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
-        onnx_model = onnx.load(inferred_path, load_external_data=False)
-        # ORT can write sibling files next to the model it receives. Quantization
-        # must use its workspace even if inference did not change the graph.
-        inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
-        needs_copy = intermediate_dir is not None or inferred_changed
+
+    onnx_model: onnx.ModelProto
+    while True:
+        with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
+            parent = os.path.dirname(tmp_dir)
+            inferred_path = os.path.join(tmp_dir, "inferred.onnx")
+            try:
+                onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
+            except OSError as exc:
+                # Standalone inference may run out of space after directory creation.
+                # Quantize already retries the entire preprocessing step.
+                if (
+                    intermediate_dir is not None
+                    or inference_dir != parent
+                    or exc.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+                ):
+                    raise
+                inference_dir = None
+                continue
+            try:
+                onnx_model = onnx.load(inferred_path, load_external_data=False)
+                if not onnx_model.HasField("graph"):
+                    raise DecodeError("Shape inference wrote an incomplete model")
+            except DecodeError:
+                # Some native writers return normally after a short write.
+                # Only retry the generated file, never a source parsing error.
+                if inference_dir != parent:
+                    raise
+                inference_dir = None
+                continue
+            inference_dir = parent
+            # ORT can write sibling files next to the model it receives.
+            inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
+            needs_copy = intermediate_dir is not None or inferred_changed
+            break
     onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
 
     if not use_external_data_format:
