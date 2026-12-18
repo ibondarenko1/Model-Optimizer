@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import importlib
 import os
+import warnings
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -316,15 +318,62 @@ def test_workspace_allows_output_outside_disposable_subtree(tmp_path):
     assert target.read_bytes() == b"independent result"
 
 
-@pytest.mark.parametrize("option", ["autotune_output_dir", "autotune_state_file"])
+@pytest.mark.parametrize(
+    "option", ["autotune_output_dir", "autotune_state_file", "autotune_timing_cache"]
+)
 def test_autotune_cannot_save_checkpoints_in_another_workspace(tmp_path, monkeypatch, option):
     source = _save_model(tmp_path, opset=19)
     preprocess = Mock(side_effect=AssertionError("invalid checkpoint reached preprocessing"))
     monkeypatch.setattr(quantize_module, "_preprocess_onnx", preprocess)
     with quantize_module._quantization_workspace(str(tmp_path / "other.onnx"), False) as work:
-        path = Path(work) / "run" / "state.yaml" if option == "autotune_state_file" else Path(work)
+        path = Path(work) if option == "autotune_output_dir" else Path(work) / "run" / "state.yaml"
         with pytest.raises(ValueError, match="workspace"):
             quantize(str(source), autotune=True, **{option: str(path)})
+
+
+def test_quantize_validates_before_strict_retention_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    output = tmp_path / "result.onnx"
+    (tmp_path / "model_static.onnx").write_bytes(b"neighbor")
+    check = Mock(wraps=onnx.checker.check_model)
+    monkeypatch.setattr(onnx.checker, "check_model", check)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(RuntimeWarning, match="Retaining intermediate"):
+            quantize(
+                str(source),
+                output_path=str(output),
+                keep_intermediate_files=True,
+                override_shapes="x:2x4",
+                calibration_eps=["cpu"],
+            )
+    check.assert_any_call(str(output))
+
+
+def test_quantize_retries_full_staging_volume(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    original = source.read_bytes()
+    output = tmp_path / "result.onnx"
+    fallback = tmp_path / "scratch"
+    fallback.mkdir()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(fallback))
+    save = trt_utils.save_intermediate_onnx
+    attempts = []
+
+    def stage(model, path, *args):
+        attempts.append(Path(path).parent)
+        if not Path(path).is_relative_to(fallback):
+            raise OSError(errno.ENOSPC, "volume full", path)
+        return save(model, path, *args)
+
+    monkeypatch.setattr(trt_utils, "save_intermediate_onnx", stage)
+    quantize(str(source), output_path=str(output), calibration_eps=["cpu"])
+    assert len(attempts) == 2
+    assert not any(path.exists() for path in attempts)
+    assert source.read_bytes() == original
+    onnx.checker.check_model(str(output))
 
 
 def test_quantize_read_only_default_output(tmp_path, read_only_models):
@@ -406,6 +455,23 @@ def test_quantize_uses_symlinked_source_with_parent_traversal(tmp_path, monkeypa
     session = ort.InferenceSession(str(destination), providers=["CPUExecutionProvider"])
     values = np.zeros((2, 3), dtype=np.float32)
     np.testing.assert_allclose(session.run(None, {"x": values})[0], np.full((2, 3), 2))
+
+
+def test_file_backed_trt_inspection_uses_source_storage(
+    tmp_path, monkeypatch, unavailable_tensorrt
+):
+    source = _save_model_with_unnamed_output(tmp_path)
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "missing"))
+    monkeypatch.setattr(trt_utils, "_requires_file_backed_parse", lambda model: True)
+    unavailable_tensorrt.Builder.side_effect = None
+    network = unavailable_tensorrt.Builder.return_value.create_network.return_value
+    network.num_layers = 0
+    parser = unavailable_tensorrt.OnnxParser.return_value
+    parser.parse_from_file.return_value = True
+    trt_utils.load_onnx_model(str(source))
+    parsed = Path(parser.parse_from_file.call_args.args[0])
+    assert parsed.parent.parent == tmp_path
+    assert not parsed.parent.exists()
 
 
 def test_unchanged_model_uses_file_backed_trt_inspection_in_workspace(tmp_path, monkeypatch):

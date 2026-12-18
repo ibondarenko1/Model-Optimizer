@@ -32,6 +32,7 @@ model.
 """
 
 import copy
+import errno
 import math
 import os
 import platform
@@ -39,7 +40,7 @@ import shutil
 import tempfile
 import warnings
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -542,14 +543,16 @@ def _check_publication_path(path: Path) -> None:
 
 
 @contextmanager
-def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
+def _quantization_workspace(
+    output_path: str, keep: bool, *, use_temp: bool = False
+) -> Iterator[str]:
     """Keep every live intermediate private, even when copies will be retained."""
     output = Path(output_path)
     _check_publication_path(output)
     destination = output.parent
     # The input and an existing output can be readable/writable even when
     # the output directory disallows creating siblings.
-    parent_dir = destination if os.access(destination, os.W_OK) else None
+    parent_dir = destination if not use_temp and os.access(destination, os.W_OK) else None
     try:
         root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=parent_dir))
     except OSError:
@@ -847,10 +850,15 @@ def quantize(
     if autotune:
         if autotune_output_dir is not None:
             _check_publication_path(Path(autotune_output_dir))
-        if autotune_state_file is not None:
-            _check_publication_path(Path(autotune_state_file))
-        elif autotune_output_dir is not None:
-            _check_publication_path(Path(autotune_output_dir) / "autotuner_state.yaml")
+        if autotune_timing_cache:
+            _check_publication_path(Path(autotune_timing_cache))
+        state = autotune_state_file
+        if state is None and autotune_output_dir is not None:
+            state = os.path.join(autotune_output_dir, "autotuner_state.yaml")
+        if state is not None:
+            _check_publication_path(Path(state))
+            stem, ext = os.path.splitext(state)
+            _check_publication_path(Path(f"{stem}_pattern_cache{ext}"))
         if autotune_verbose:
             log_level = "DEBUG"
     configure_logging(log_level.upper(), log_file)
@@ -892,7 +900,40 @@ def quantize(
         and not trt_plugins_precision
         and not autotune
     )
-    with _quantization_workspace(output_path, keep_intermediate_files) as work_dir:
+    with ExitStack() as active:
+        # Allocation can succeed on a volume without room for the model and
+        # its weights. Only retry staging, before calibration or publication.
+        for use_temp in (False, True):
+            try:
+                with ExitStack() as attempt:
+                    work_dir = attempt.enter_context(
+                        _quantization_workspace(
+                            output_path, keep_intermediate_files, use_temp=use_temp
+                        )
+                    )
+                    prepared = _preprocess_onnx(
+                        onnx_path,
+                        use_external_data_format,
+                        os.path.join(work_dir, os.path.basename(output_path)),
+                        enable_shared_constants_duplication,
+                        trt_plugins,
+                        trt_plugins_precision,
+                        override_shapes,  # type: ignore[arg-type]
+                        simplify,
+                        quantize_mode,
+                        opset,
+                        allow_cpu_fallback=allow_cpu_fallback,
+                    )
+                    active.enter_context(attempt.pop_all())
+                break
+            except OSError as exc:
+                if use_temp or exc.errno not in (
+                    errno.ENOSPC,
+                    getattr(errno, "EDQUOT", errno.ENOSPC),
+                ):
+                    raise
+                logger.warning("Insufficient staging space. Retrying in temporary storage.")
+
         (
             onnx_path,
             onnx_model,
@@ -903,19 +944,7 @@ def quantize(
             custom_ops_to_cast_fp32,
             custom_ops_to_quantize,
             trt_unavailable,
-        ) = _preprocess_onnx(
-            onnx_path,
-            use_external_data_format,
-            os.path.join(work_dir, os.path.basename(output_path)),
-            enable_shared_constants_duplication,
-            trt_plugins,
-            trt_plugins_precision,
-            override_shapes,  # type: ignore[arg-type]
-            simplify,
-            quantize_mode,
-            opset,
-            allow_cpu_fallback=allow_cpu_fallback,
-        )
+        ) = prepared
         if use_external_data_format:
             _check_publication_path(Path(output_path + "_data"))
         if autotune and _has_qdq_site(onnx_model):
@@ -1115,12 +1144,12 @@ def quantize(
         if autotune_context is not None:
             autotune_context.cleanup()
 
-    # Check if the quantized model is valid
-    try:
-        logger.info("Validating quantized model")
-        onnx.checker.check_model(output_path)
-    except C.ValidationError as e:
-        logger.warning("ONNX model checker failed, check your deployment status")
-        logger.warning(e)
+        # Validate before retention can issue a warning or raise.
+        try:
+            logger.info("Validating quantized model")
+            onnx.checker.check_model(output_path)
+        except C.ValidationError as e:
+            logger.warning("ONNX model checker failed, check your deployment status")
+            logger.warning(e)
 
     logger.info("Quantization process completed")
