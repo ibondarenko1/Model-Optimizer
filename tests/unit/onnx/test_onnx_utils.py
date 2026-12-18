@@ -15,6 +15,7 @@
 
 import os
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -273,6 +274,88 @@ def test_save_onnx_preserves_unloaded_external_data(tmp_path, monkeypatch, mixed
         np.testing.assert_array_equal(onnx.numpy_helper.to_array(tensor), weight + i)
     assert sidecar.read_bytes() == weight.tobytes() + ((weight + 1).tobytes() if mixed else b"")
     assert unloaded.graph.SerializeToString() == original_graph
+
+
+def test_save_intermediate_reserves_external_sidecar(tmp_path):
+    model = make_model(
+        make_graph(
+            [make_node("Identity", ["weight"], ["output"])],
+            "intermediate_external_data",
+            [],
+            [make_tensor_value_info("output", onnx.TensorProto.FLOAT, [2048])],
+            initializer=[onnx.numpy_helper.from_array(np.arange(2048, dtype=np.float32), "weight")],
+        ),
+        opset_imports=[make_opsetid("", 21)],
+    )
+    preferred = tmp_path / "copy.onnx"
+    sidecar = Path(str(preferred) + "_data")
+    sidecar.write_bytes(b"user weights")
+    files = []
+
+    saved = onnx_utils.save_intermediate_onnx(
+        model, str(preferred), save_as_external_data=True, intermediate_files=files
+    )
+
+    assert Path(saved) == tmp_path / "copy_1.onnx"
+    assert Path(str(saved) + "_data").is_file()
+    assert sidecar.read_bytes() == b"user weights"
+    assert files == [saved, str(saved) + "_data"]
+    assert Path(str(saved) + "_data").read_bytes() != b""
+    onnx.checker.check_model(saved)
+
+
+def test_save_intermediate_removes_unused_reserved_sidecar(tmp_path):
+    model = make_model(
+        make_graph(
+            [make_node("Identity", ["weight"], ["output"])],
+            "intermediate_inline_data",
+            [],
+            [make_tensor_value_info("output", onnx.TensorProto.FLOAT, [4])],
+            initializer=[onnx.numpy_helper.from_array(np.arange(4, dtype=np.float32), "weight")],
+        ),
+        opset_imports=[make_opsetid("", 21)],
+    )
+    files = []
+    saved = onnx_utils.save_intermediate_onnx(
+        model, str(tmp_path / "copy.onnx"), save_as_external_data=True, intermediate_files=files
+    )
+
+    assert Path(saved).is_file()
+    assert not Path(str(saved) + "_data").exists()
+    assert files == [saved]
+
+
+def test_save_intermediate_preserves_late_sidecar_replacement(tmp_path, monkeypatch):
+    model = make_model(
+        make_graph(
+            [make_node("Identity", ["weight"], ["output"])],
+            "late_sidecar_replacement",
+            [],
+            [make_tensor_value_info("output", onnx.TensorProto.FLOAT, [4])],
+            initializer=[onnx.numpy_helper.from_array(np.arange(4, dtype=np.float32), "weight")],
+        ),
+        opset_imports=[make_opsetid("", 21)],
+    )
+    preferred = tmp_path / "copy.onnx"
+    sidecar = Path(str(preferred) + "_data")
+    files = []
+
+    def late_writer_then_fail(model, path, save_as_external_data=False, **kwargs):
+        assert save_as_external_data
+        replacement = tmp_path / "other.weights"
+        replacement.write_bytes(b"late writer")
+        replacement.replace(sidecar)
+        raise OSError("simulated save failure")
+
+    monkeypatch.setattr(onnx_utils, "save_onnx", late_writer_then_fail)
+    with pytest.raises(OSError, match="simulated save failure"):
+        onnx_utils.save_intermediate_onnx(
+            model, str(preferred), save_as_external_data=True, intermediate_files=files
+        )
+
+    assert not preferred.exists()
+    assert sidecar.read_bytes() == b"late writer"
+    assert files == []
 
 
 def _make_external_initializer(
