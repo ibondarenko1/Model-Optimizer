@@ -283,25 +283,27 @@ def quantize(
         # Quantize in INT8 mode using ORT's Entropy or MinMax calibration method, with
         # ActivationSymmetric as True. For MinMax, that's equivalent to max calibration.
         logger.info(f"Starting INT8 quantization with '{calibration_method}' calibration")
-        quantize_static(
-            onnx_path,
-            tmp_onnx_path,
-            calibration_data_reader,
-            op_types_to_quantize=op_types_to_quantize,
-            nodes_to_quantize=nodes_to_quantize,
-            per_channel=True,
-            extra_options=trt_guided_options,
-            use_external_data_format=use_external_data_format,
-            calibrate_method=(
-                CalibrationMethod.Entropy
-                if calibration_method == "entropy"
-                # With ActivationSymmetric as True, MinMax calibration is equivalent to max calibration
-                else CalibrationMethod.MinMax
-            ),
-        )
         intermediate_generated_files.append(tmp_onnx_path)
-        if use_external_data_format:
-            intermediate_generated_files.append(tmp_onnx_path + ".data")
+        try:
+            quantize_static(
+                onnx_path,
+                tmp_onnx_path,
+                calibration_data_reader,
+                op_types_to_quantize=op_types_to_quantize,
+                nodes_to_quantize=nodes_to_quantize,
+                per_channel=True,
+                extra_options=trt_guided_options,
+                use_external_data_format=use_external_data_format,
+                calibrate_method=(
+                    CalibrationMethod.Entropy
+                    if calibration_method == "entropy"
+                    # With ActivationSymmetric as True, MinMax calibration is equivalent to max calibration
+                    else CalibrationMethod.MinMax
+                ),
+            )
+        finally:
+            if use_external_data_format and os.path.isfile(tmp_onnx_path + ".data"):
+                intermediate_generated_files.append(tmp_onnx_path + ".data")
 
         # Post-processing of the onnx model after ORT quantization
         logger.info("Starting post-processing of quantized model")

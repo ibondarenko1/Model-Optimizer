@@ -36,7 +36,6 @@ import errno
 import math
 import os
 import platform
-import shutil
 import tempfile
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -85,6 +84,7 @@ from modelopt.onnx.utils import (
     duplicate_shared_constants,
     get_opset_version,
     name_onnx_nodes,
+    save_intermediate_onnx,
     save_onnx,
 )
 
@@ -162,9 +162,11 @@ def _preprocess_onnx(
     quantize_mode: str = "int8",
     opset: int | None = None,
     allow_cpu_fallback: bool = False,
+    intermediate_generated_files: list[str] | None = None,
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
-    intermediate_generated_files = []
+    if intermediate_generated_files is None:
+        intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
@@ -183,17 +185,23 @@ def _preprocess_onnx(
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
-        onnx_path = os.path.join(output_dir, f"{model_name}_reconciled.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
-        intermediate_generated_files.append(onnx_path)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_reconciled.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
 
     if has_custom_op:
-        onnx_path = os.path.join(output_dir, f"{model_name}_ort_support.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_ort_support.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(
             f"Model with custom ops is saved to {onnx_path}. Model contains custom ops: {custom_ops}"
         )
-        intermediate_generated_files.append(onnx_path)
     elif platform.system() != "Windows":
         logger.info(
             "No custom ops found. If that's not correct, please make sure that the 'tensorrt' python package"
@@ -253,10 +261,13 @@ def _preprocess_onnx(
                     new_opset_imports.append(onnx.helper.make_opsetid(domain, version))
             onnx_model.ClearField("opset_import")
             onnx_model.opset_import.extend(new_opset_imports)
-        onnx_path = os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(f"Model is cloned to {onnx_path} with opset_version {target_opset}")
-        intermediate_generated_files.append(onnx_path)
 
     # Simplify model if requested
     if simplify:
@@ -265,9 +276,12 @@ def _preprocess_onnx(
             model_simp = onnxslim.slim(onnx_model, skip_fusion_patterns=["FusionGemm"])
             if model_simp:
                 onnx_model = model_simp
-                onnx_path = os.path.join(output_dir, f"{model_name}_simp.onnx")
-                save_onnx(onnx_model, onnx_path, use_external_data_format)
-                intermediate_generated_files.append(onnx_path)
+                onnx_path = save_intermediate_onnx(
+                    onnx_model,
+                    os.path.join(output_dir, f"{model_name}_simp.onnx"),
+                    use_external_data_format,
+                    intermediate_generated_files,
+                )
                 logger.info(f"Simplified model was validated and saved in {onnx_path}")
             else:
                 logger.warning(
@@ -296,10 +310,13 @@ def _preprocess_onnx(
         )  # FasterViT-0, eef
 
     if is_named or is_duplicated_constant:
-        onnx_path = os.path.join(output_dir, f"{model_name}_named.onnx")
-        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.join(output_dir, f"{model_name}_named.onnx"),
+            use_external_data_format,
+            intermediate_generated_files,
+        )
         logger.info(f"Model is cloned to {onnx_path} after naming the nodes")
-        intermediate_generated_files.append(onnx_path)
 
     # If custom op precisions are given, add Cast or Q/DQ where appropriate.
     custom_ops_to_cast = {}
@@ -310,10 +327,13 @@ def _preprocess_onnx(
         )
         if custom_ops_to_cast.get("fp16", {}):
             onnx_model = cast_custom_ops(onnx_model, custom_ops_to_cast["fp16"])
-            onnx_path = os.path.join(output_dir, f"{model_name}_castFP16.onnx")
-            save_onnx(onnx_model, onnx_path, use_external_data_format)
+            onnx_path = save_intermediate_onnx(
+                onnx_model,
+                os.path.join(output_dir, f"{model_name}_castFP16.onnx"),
+                use_external_data_format,
+                intermediate_generated_files,
+            )
             logger.info(f"Model is cloned to {onnx_path} after casting tensors to FP16")
-            intermediate_generated_files.append(onnx_path)
 
     return (
         onnx_path,
@@ -492,9 +512,8 @@ _WORKSPACE_PREFIX = "modelopt_quantize_"
 _WORKSPACE_LOCK = ".modelopt-quantization.lock"
 
 
-def _retain_intermediates(work: Path, destination: Path) -> bool:
+def _retain_intermediates(files: list[Path], destination: Path) -> bool:
     """Link the completed set beside the output, or keep it together in its own directory."""
-    files = [p for p in work.iterdir() if p.is_file()]
     if any(os.path.lexists(destination / p.name) for p in files):
         return False
 
@@ -544,7 +563,7 @@ def _check_publication_path(path: Path) -> None:
 
 @contextmanager
 def _quantization_workspace(
-    output_path: str, keep: bool, *, use_temp: bool = False
+    output_path: str, keep: bool, generated: list[str], *, use_temp: bool = False
 ) -> Iterator[str]:
     """Keep every live intermediate private, even when copies will be retained."""
     output = Path(output_path)
@@ -572,7 +591,12 @@ def _quantization_workspace(
             try:
                 yield str(work)
                 if keep:
-                    remove = _retain_intermediates(work, destination)
+                    files = [
+                        Path(path)
+                        for path in generated
+                        if Path(path).parent == work and os.path.isfile(path)
+                    ]
+                    remove = _retain_intermediates(files, destination)
             except BaseException:
                 if keep:
                     logger.error(f"Retaining intermediate models in {work}")
@@ -584,7 +608,13 @@ def _quantization_workspace(
                     )
             finally:
                 if remove:
-                    shutil.rmtree(work)
+                    # Another process can place a checkpoint or log here. Only
+                    # the files registered by this conversion belong to it.
+                    for path in map(Path, generated):
+                        if path.parent == work:
+                            path.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        work.rmdir()
     finally:
         lock.unlink(missing_ok=True)
         with suppress(OSError):
@@ -882,11 +912,12 @@ def quantize(
         else:
             # This location must be discoverable even when INFO logging is off.
             output_path = os.path.join(tempfile.mkdtemp(prefix="modelopt_output_"), filename)
-            warnings.warn(
-                f"Input directory is read-only. Using output path {output_path}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            message = f"Input directory is read-only. Using output path {output_path}"
+            try:
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+            except RuntimeWarning:
+                # A strict warning filter must not prevent conversion.
+                logger.warning(message)
     else:
         output_path = _resolve_model_parent(output_path)
         output_dir = os.path.dirname(output_path)
@@ -906,9 +937,10 @@ def quantize(
         for use_temp in (False, True):
             try:
                 with ExitStack() as attempt:
+                    generated: list[str] = []
                     work_dir = attempt.enter_context(
                         _quantization_workspace(
-                            output_path, keep_intermediate_files, use_temp=use_temp
+                            output_path, keep_intermediate_files, generated, use_temp=use_temp
                         )
                     )
                     prepared = _preprocess_onnx(
@@ -923,6 +955,7 @@ def quantize(
                         quantize_mode,
                         opset,
                         allow_cpu_fallback=allow_cpu_fallback,
+                        intermediate_generated_files=generated,
                     )
                     active.enter_context(attempt.pop_all())
                 break
