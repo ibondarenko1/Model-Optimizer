@@ -46,6 +46,14 @@ __all__ = [
 ]
 
 
+class _CalibrationFiles(list[str]):
+    """Record generated files and where probes may write when the source stays in place."""
+
+    def __init__(self, directory: str):
+        super().__init__()
+        self.directory = directory
+
+
 def get_input_shapes(onnx_path: str) -> dict[str, list[int]]:
     """Returns the input shapes of the given ONNX model."""
     onnx_model = onnx.load(onnx_path)
@@ -111,9 +119,12 @@ def get_extended_model_outputs(
 
     # Initialize ORT session.
     if use_external_data_format:
+        probe = os.path.splitext(onnx_path)[0] + "_extended.onnx"
+        if isinstance(intermediate_generated_files, _CalibrationFiles):
+            probe = os.path.join(intermediate_generated_files.directory, os.path.basename(probe))
         extended_onnx_path = save_intermediate_onnx(
             extended_model,
-            os.path.splitext(onnx_path)[0] + "_extended.onnx",
+            probe,
             save_as_external_data=True,
             intermediate_files=intermediate_generated_files,
         )
