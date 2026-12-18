@@ -62,6 +62,7 @@ from modelopt.onnx.quantization.calib_utils import (
 from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
 from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
 from modelopt.onnx.quantization.graph_selection import (
+    _CalibrationFiles,
     find_nodes_from_mha_to_exclude,
     find_nodes_to_exclude,
     get_input_shapes,
@@ -952,7 +953,7 @@ def quantize(
         # volume only when retaining intermediates beside the result.
         for index, use_temp in enumerate((not keep_intermediate_files, keep_intermediate_files)):
             with ExitStack() as attempt:
-                generated: list[str] = []
+                generated = _CalibrationFiles()
                 work_dir: str | None = None
                 try:
                     work_dir = attempt.enter_context(
@@ -960,6 +961,7 @@ def quantize(
                             output_path, keep_intermediate_files, generated, use_temp=use_temp
                         )
                     )
+                    generated.directory = work_dir
                     prepared = _preprocess_onnx(
                         onnx_path,
                         use_external_data_format,

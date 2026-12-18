@@ -318,6 +318,31 @@ def test_loader_reserves_inference_output_before_native_write(tmp_path, monkeypa
     onnx.checker.check_model(saved)
 
 
+def test_quantize_uses_output_workspace_when_source_and_temp_are_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path))
+    models, results = tmp_path / "models", tmp_path / "results"
+    models.mkdir()
+    results.mkdir()
+    source = _save_model_with_unnamed_output(models)
+    original = source.read_bytes()
+    output = results / "result.onnx"
+    infer = onnx.shape_inference.infer_shapes_path
+
+    def write(src, dst, *args, **kwargs):
+        if Path(dst).parent.parent in (models, tmp_path):
+            raise OSError(errno.ENOSPC, "inference volume full")
+        return infer(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onnx.shape_inference, "infer_shapes_path", write)
+    module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(module, "quantize_int8", lambda **kw: onnx.load(kw["onnx_path"]))
+    quantize(str(source), output_path=str(output), calibration_eps=["cpu"])
+    assert source.read_bytes() == original
+    assert list(results.iterdir()) == [output]
+    onnx.checker.check_model(str(output))
+
+
 def test_standalone_loader_retries_full_inference_write(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     models = tmp_path / "models"
