@@ -573,6 +573,31 @@ def test_quantize_keeps_requested_ort_output(tmp_path, monkeypatch, mode):
     assert any(node.op_type == "DequantizeLinear" for node in onnx.load(retained).graph.node)
 
 
+def test_failed_ort_save_registers_partial_model_and_weights(tmp_path, monkeypatch):
+    from modelopt.onnx.quantization import ort_quantization
+
+    def fail_save(source, target, *args, **kwargs):
+        Path(target).write_bytes(b"partial model")
+        Path(target + ".data").write_bytes(b"partial weights")
+        raise OSError(errno.ENOSPC, "calibration volume full")
+
+    monkeypatch.setattr(ort_quantization, "_quantize_static", fail_save)
+    generated: list[str] = []
+    with pytest.raises(OSError, match="calibration volume full"):
+        ort_quantization._quantize_intermediate(
+            "source.onnx",
+            None,
+            intermediate_dir=str(tmp_path),
+            intermediate_generated_files=generated,
+            keep_intermediate_files=True,
+            use_external_data_format=True,
+        )
+    assert len(generated) == 2
+    assert generated[1] == generated[0] + ".data"
+    quantize_module._discard_intermediates(tmp_path, generated)
+    assert not list(tmp_path.iterdir())
+
+
 def test_simplified_save_retries_on_full_volume(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)

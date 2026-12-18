@@ -496,10 +496,7 @@ def _load_onnx_model(
         if override_shapes:
             override_shapes_arr = parse_shapes_spec(override_shapes)
             for graph_input in onnx_model.graph.input:
-                if (
-                    graph_input.name not in input_names
-                    or graph_input.name not in override_shapes_arr
-                ):
+                if graph_input.name not in input_names:
                     continue
                 inp_shapes = override_shapes_arr[graph_input.name]
                 logger.info(f"Setting '{graph_input.name}' shape to {inp_shapes}")
