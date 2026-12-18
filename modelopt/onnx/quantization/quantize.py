@@ -31,6 +31,7 @@ This tool inserts Quantize-Dequantize (QDQ) nodes following compiler-friendly pa
 model.
 """
 
+import contextlib
 import copy
 import math
 import os
@@ -175,6 +176,11 @@ def _preprocess_onnx(
             allow_cpu_fallback=allow_cpu_fallback,
         )
     )
+
+    # Any copy returned here lives in a private directory owned by the loader.
+    # Register it after its files so cleanup can drop it only when empty.
+    if onnx_path in intermediate_generated_files:
+        intermediate_generated_files.append(os.path.dirname(onnx_path))
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
@@ -1003,6 +1009,10 @@ def quantize(
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
         for file in intermediate_generated_files:
+            if os.path.isdir(file):
+                with contextlib.suppress(OSError):
+                    os.rmdir(file)
+                continue
             if os.path.exists(file):
                 os.remove(file)
             if use_external_data_format and os.path.exists(file + "_data"):
