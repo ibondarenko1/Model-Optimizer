@@ -540,6 +540,42 @@ def test_quantize_keeps_an_output_reached_through_a_linked_directory(tmp_path):
     onnx.checker.check_model(str(models / "model_static.onnx"))
 
 
+def test_quantize_keeps_an_interleaved_output(monkeypatch, tmp_path):
+    """A concurrent job can publish at the old numbered path before cleanup."""
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "matmul",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8])],
+        initializer=[helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.5] * 64)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10)
+    first, second = tmp_path / "first.pb", tmp_path / "second.pb"
+    onnx.save(model, first)
+    onnx.save(model, second)
+    sibling = tmp_path / "first_static.onnx_data"
+    sibling.write_bytes(b"user weights")
+    first_output = tmp_path / "first.quant.onnx"
+    second_output = tmp_path / "first_static_1.onnx"
+    save = quantize_module.save_onnx
+
+    def publish(model, path, *args, **kwargs):
+        save(model, path, *args, **kwargs)
+        if path == str(first_output):
+            moq.quantize(str(second), calibration_eps=["cpu"], output_path=str(second_output))
+            onnx.checker.check_model(str(second_output))
+
+    monkeypatch.setattr(quantize_module, "save_onnx", publish)
+    moq.quantize(
+        str(first), calibration_eps=["cpu"], override_shapes="x:2x8", output_path=str(first_output)
+    )
+
+    onnx.checker.check_model(str(first_output))
+    onnx.checker.check_model(str(second_output))
+    assert sibling.read_bytes() == b"user weights"
+
+
 @pytest.mark.parametrize(
     ("autotune_verbose", "log_level", "expected_log_level"),
     [(False, "WARNING", "WARNING"), (True, "ERROR", "DEBUG")],

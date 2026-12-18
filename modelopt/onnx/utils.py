@@ -935,7 +935,7 @@ def save_intermediate_onnx(
     stem, ext = os.path.splitext(onnx_path)
     path, n = onnx_path, 0
     while True:
-        if not os.path.exists(path + "_data"):
+        if not os.path.lexists(path + "_data"):
             try:
                 os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                 break
@@ -943,10 +943,17 @@ def save_intermediate_onnx(
                 pass
         n += 1
         path = f"{stem}_{n}{ext}"
-    save_onnx(model, path, save_as_external_data)
+    try:
+        save_onnx(model, path, save_as_external_data)
+    except BaseException:
+        # The model name was reserved above and its companion did not exist.
+        for partial in (path, path + "_data"):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(partial)
+        raise
     if intermediate_files is not None:
         intermediate_files.append(path)
-        if os.path.exists(path + "_data"):
+        if os.path.isfile(path + "_data"):
             intermediate_files.append(path + "_data")
     return path
 
