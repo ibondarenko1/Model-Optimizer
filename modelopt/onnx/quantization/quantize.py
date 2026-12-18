@@ -181,6 +181,9 @@ def _preprocess_onnx(
             intermediate_generated_files,
             allow_cpu_fallback=allow_cpu_fallback,
             intermediate_dir=output_dir,
+            # INT4 consumes the source in memory. Unlike INT8 and FP8 it does
+            # not write calibration probes next to the input model.
+            stage_unchanged="int4" not in quantize_mode,
         )
     )
 

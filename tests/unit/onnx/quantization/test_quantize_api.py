@@ -88,8 +88,63 @@ OPSET_SCENARIOS = [
 ]
 
 
+def test_int4_rtn_reuses_prepared_model_without_a_staged_copy(tmp_path, monkeypatch):
+    module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    model, _ = _make_guard_models()
+    model.ir_version = 10
+    model.opset_import[0].version = MIN_OPSET["int4"]
+    model.graph.node[0].name = "identity"
+    source = tmp_path / "prepared.onnx"
+    onnx.save(model, source)
+    before = source.read_bytes()
+
+    def quantize_rtn(**kwargs):
+        assert kwargs["onnx_path"] == str(source)
+        return onnx.load(kwargs["onnx_path"])
+
+    monkeypatch.setattr(module, "quantize_int4", quantize_rtn)
+    module.quantize(
+        str(source), quantize_mode="int4", calibration_method="rtn", calibration_eps=["cpu"]
+    )
+    assert source.read_bytes() == before
+    onnx.checker.check_model(str(tmp_path / "prepared.quant.onnx"))
+
+
+def test_external_probe_cannot_remove_another_conversion_output(tmp_path, monkeypatch):
+    from modelopt.onnx.quantization.graph_selection import get_extended_model_outputs
+
+    module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    model, _ = _make_guard_models()
+    model.ir_version = 10
+    model.graph.node[0].name = "identity"
+    source = tmp_path / "input.pb"
+    onnx.save(model, source)
+    (tmp_path / "input_extended.onnx").write_bytes(b"existing")
+    other = tmp_path / "input_extended_1.onnx"
+
+    def calibrate(**kwargs):
+        get_extended_model_outputs(
+            kwargs["onnx_path"],
+            onnx.load(kwargs["onnx_path"]),
+            True,
+            kwargs["intermediate_generated_files"],
+            kwargs["calibration_data_reader"],
+            ["cpu"],
+        )
+        # Another conversion finishes after the probe and before cleanup.
+        onnx.save(model, other)
+        return model
+
+    monkeypatch.setattr(module, "quantize_int8", calibrate)
+    module.quantize(str(source), calibration_eps=["cpu"], use_external_data_format=True)
+    assert other.read_bytes() == source.read_bytes()
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_quantize_keeps_another_output_when_cleanup_fails(tmp_path, monkeypatch, fail):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     module = importlib.import_module("modelopt.onnx.quantization.quantize")
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     model, _ = _make_guard_models()

@@ -438,6 +438,7 @@ def _load_onnx_model(
     intermediate_generated_files: list[str] | None = None,
     allow_cpu_fallback: bool = False,
     intermediate_dir: str | None = None,
+    stage_unchanged: bool = True,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
     """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
@@ -551,7 +552,7 @@ def _load_onnx_model(
             assert candidate_model is not None
             onnx_model = candidate_model
             inference_dir = parent
-            needs_copy = intermediate_dir is not None or inferred_changed
+            needs_copy = inferred_changed or (intermediate_dir is not None and stage_unchanged)
             break
     onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
 
@@ -596,12 +597,17 @@ def _load_onnx_model(
     # GraphSurgeon treats an initializer-backed input as a constant and drops its
     # ValueInfo. Restore those inputs after export so callers can still override
     # the initializer at runtime, preserving the original input order.
-    initializer_names = {initializer.name for initializer in onnx_model.graph.initializer}
     original_input_order = [graph_input.name for graph_input in onnx_model.graph.input]
+    input_names_set = set(original_input_order)
+    input_defaults = {
+        tensor.name: tensor
+        for tensor in onnx_model.graph.initializer
+        if tensor.name in input_names_set
+    }
     runtime_input_info = {
         graph_input.name: copy.deepcopy(graph_input)
         for graph_input in onnx_model.graph.input
-        if graph_input.name in initializer_names
+        if graph_input.name in input_defaults
     }
 
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
@@ -643,6 +649,13 @@ def _load_onnx_model(
     graph.toposort()
     onnx_model = export_onnx(graph)
     if runtime_input_info:
+        # An unused input may lose its initializer too. Without that value the
+        # exported model would require a feed that was previously optional.
+        exported_names = {tensor.name for tensor in onnx_model.graph.initializer}
+        onnx_model.graph.initializer.extend(
+            tensor for name, tensor in input_defaults.items() if name not in exported_names
+        )
+        input_defaults.clear()
         exported_inputs = {graph_input.name: graph_input for graph_input in onnx_model.graph.input}
         ordered_inputs = []
         for name in original_input_order:
@@ -703,8 +716,12 @@ def _load_onnx_model(
         onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
     except BaseException:
         for path in generated:
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not remove temporary model file %s: %s", path, exc)
         if private_dir is not None:
             with contextlib.suppress(OSError):
                 os.rmdir(private_dir)

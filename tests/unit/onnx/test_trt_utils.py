@@ -837,15 +837,27 @@ def test_failed_quantization_keeps_private_intermediates(tmp_path, monkeypatch, 
     assert (work / "stage.onnx").read_bytes() == b"model"
 
 
-def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, monkeypatch, busy):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, name="model.pb")
     original = source.read_bytes()
     intermediates = []
     real_check_model = onnx.checker.check_model
+    blocked = []
+
+    def reject_remove(path, *args, **kwargs):
+        if blocked and Path(path) == blocked[0]:
+            raise PermissionError("busy model")
+        return remove(path, *args, **kwargs)
+
+    remove = os.remove
+    monkeypatch.setattr(os, "remove", reject_remove)
 
     def reject_generated_copy(model_or_path, *args, **kwargs):
         if isinstance(model_or_path, str) and model_or_path != str(source):
+            if busy:
+                blocked.append(Path(model_or_path))
             raise onnx.checker.ValidationError("simulated checker failure")
         return real_check_model(model_or_path, *args, **kwargs)
 
@@ -859,7 +871,11 @@ def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, mo
         )
 
     assert source.read_bytes() == original
-    assert set(tmp_path.iterdir()) == {source}
+    if busy:
+        assert blocked[0].exists()
+        assert not Path(str(blocked[0]) + "_data").exists()
+    else:
+        assert set(tmp_path.iterdir()) == {source}
     assert intermediates == []
 
 
@@ -1259,6 +1275,7 @@ def test_loader_preserves_input_order_with_initializer_input_override(
         monkeypatch.setattr(trt_utils, "get_custom_layers", lambda *a, **kw: (["plugin"], {}))
         monkeypatch.setattr(trt_utils, "infer_types_shapes_tensorrt", lambda model, *_: model)
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4])
+    unused = helper.make_tensor_value_info("unused", TensorProto.FLOAT, [1])
     w = helper.make_tensor_value_info("w", TensorProto.FLOAT, [4, 4])
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4])
     graph = helper.make_graph(
@@ -1267,9 +1284,12 @@ def test_loader_preserves_input_order_with_initializer_input_override(
             helper.make_node("Identity", ["h"], ["y"], name="plugin"),
         ],
         "add_identity",
-        [x, w],
+        [x, w, unused],
         [y],
-        initializer=[numpy_helper.from_array(np.eye(4, dtype=np.float32), "w")],
+        initializer=[
+            numpy_helper.from_array(np.eye(4, dtype=np.float32), "w"),
+            numpy_helper.from_array(np.array([7], dtype=np.float32), "unused"),
+        ],
     )
     model = helper.make_model(
         graph,
@@ -1282,7 +1302,9 @@ def test_loader_preserves_input_order_with_initializer_input_override(
 
     loaded, _, _, loaded_path, _ = trt_utils.load_onnx_model(str(source), override_shapes="x:4x4")
 
-    assert [value.name for value in loaded.graph.input] == ["x", "w"]
+    assert [value.name for value in loaded.graph.input] == ["x", "w", "unused"]
+    defaults = {v.name: v for v in loaded.graph.initializer}
+    np.testing.assert_array_equal(numpy_helper.to_array(defaults["unused"]), [7])
     x_shape = loaded.graph.input[0].type.tensor_type.shape.dim
     w_shape = loaded.graph.input[1].type.tensor_type.shape.dim
     assert [dim.dim_value for dim in x_shape] == [4, 4]
@@ -1292,7 +1314,7 @@ def test_loader_preserves_input_order_with_initializer_input_override(
     if custom_op:
         saved = onnx.load(loaded_path)
         assert saved.graph.node[-1].domain == "trt.plugins"
-        assert [value.name for value in saved.graph.input] == ["x", "w"]
+        assert [value.name for value in saved.graph.input] == ["x", "w", "unused"]
         return
     session = ort.InferenceSession(loaded_path, providers=["CPUExecutionProvider"])
     values = np.ones((4, 4), dtype=np.float32)
