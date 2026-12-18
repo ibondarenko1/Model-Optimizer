@@ -946,12 +946,13 @@ def quantize(
         for index, use_temp in enumerate((not keep_intermediate_files, keep_intermediate_files)):
             with ExitStack() as attempt:
                 generated: list[str] = []
-                work_dir = attempt.enter_context(
-                    _quantization_workspace(
-                        output_path, keep_intermediate_files, generated, use_temp=use_temp
-                    )
-                )
+                work_dir: str | None = None
                 try:
+                    work_dir = attempt.enter_context(
+                        _quantization_workspace(
+                            output_path, keep_intermediate_files, generated, use_temp=use_temp
+                        )
+                    )
                     prepared = _preprocess_onnx(
                         onnx_path,
                         use_external_data_format,
@@ -973,7 +974,8 @@ def quantize(
                     ):
                         raise
                     # An abandoned attempt is not a retained result. Never replay calibration.
-                    _discard_intermediates(Path(work_dir), generated)
+                    if work_dir is not None:
+                        _discard_intermediates(Path(work_dir), generated)
                     logger.warning("Insufficient staging space. Retrying on alternate storage.")
                     continue
                 active.enter_context(attempt.pop_all())
