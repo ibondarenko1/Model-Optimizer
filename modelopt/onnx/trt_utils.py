@@ -15,6 +15,7 @@
 
 """This module contains TensorRT utils."""
 
+import contextlib
 import copy
 import ctypes
 import filecmp
@@ -214,7 +215,7 @@ def get_custom_layers(
                 model_path,
                 save_as_external_data=True,
                 all_tensors_to_one_file=True,
-                location="model.data",
+                location=f"{os.path.basename(tmpdir)}.data",
                 size_threshold=0,
             )
             parse_ok = parser.parse_from_file(model_path)
@@ -420,10 +421,6 @@ def _load_onnx_model(
         )
     onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
 
-    if intermediate_dir is None:
-        intermediate_dir = source_dir if os.access(source_dir, os.W_OK) else tempfile.gettempdir()
-    stem = os.path.join(intermediate_dir, os.path.splitext(os.path.basename(onnx_path))[0])
-
     if not use_external_data_format:
         try:
             model_size = onnx_model.ByteSize()
@@ -443,7 +440,7 @@ def _load_onnx_model(
 
     # If inputs are dynamic and override shapes are given, set them as static
     dynamic_inputs = get_dynamic_graph_inputs(onnx_model)
-    static_shaped_onnx_path = None
+    shapes_overridden = False
     if len(dynamic_inputs) > 0:
         input_names = [inp.name for inp in dynamic_inputs]
         logger.info(f"Model has dynamic inputs: {input_names}")
@@ -451,7 +448,10 @@ def _load_onnx_model(
         if override_shapes:
             override_shapes_arr = parse_shapes_spec(override_shapes)
             for graph_input in onnx_model.graph.input:
-                if graph_input.name not in input_names:
+                if (
+                    graph_input.name not in input_names
+                    or graph_input.name not in override_shapes_arr
+                ):
                     continue
                 inp_shapes = override_shapes_arr[graph_input.name]
                 logger.info(f"Setting '{graph_input.name}' shape to {inp_shapes}")
@@ -460,20 +460,14 @@ def _load_onnx_model(
                 ):
                     if not d.dim_value:
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
-
-            static_shaped_onnx_path = save_intermediate_onnx(
-                onnx_model,
-                stem + "_static.onnx",
-                use_external_data_format,
-                intermediate_generated_files,
-            )
+                        shapes_overridden = True
 
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
         try:
             custom_layers, all_tensor_info = get_custom_layers(
-                static_shaped_onnx_path or (onnx_model if needs_copy else onnx_path),
+                onnx_model if shapes_overridden or needs_copy else onnx_path,
                 trt_plugins,
             )
         except _TensorRTUnavailableError as e:
@@ -502,30 +496,42 @@ def _load_onnx_model(
     graph.toposort()
     onnx_model = export_onnx(graph)
 
-    # Enforce IR version = 10
-    ir_version_onnx_path = None
+    # Save only after TensorRT has supplied any missing type and shape metadata.
+    suffix = "_static" if shapes_overridden else ""
     if onnx_model.ir_version > MAX_IR_VERSION:
         onnx_model.ir_version = MAX_IR_VERSION
-        ir_version_onnx_path = save_intermediate_onnx(
-            onnx_model,
-            (os.path.splitext(static_shaped_onnx_path)[0] if static_shaped_onnx_path else stem)
-            + f"_ir{MAX_IR_VERSION}.onnx",
-            use_external_data_format,
-            intermediate_generated_files,
-        )
+        suffix += f"_ir{MAX_IR_VERSION}"
 
-    # Path consumers (including the large-model checker) need the same inferred
-    # shapes as in-memory consumers after the temporary inference file is gone.
-    loaded_path = ir_version_onnx_path or static_shaped_onnx_path
-    if not loaded_path and needs_copy:
-        loaded_path = save_intermediate_onnx(
-            onnx_model,
-            stem + "_inferred.onnx",
-            use_external_data_format,
-            intermediate_generated_files,
-        )
-    loaded_path = loaded_path or onnx_path
-    onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
+    loaded_path = onnx_path
+    generated: list[str] = []
+    private_dir = None
+    try:
+        if suffix or needs_copy or has_custom_op:
+            if intermediate_dir is None:
+                if os.access(source_dir, os.W_OK):
+                    intermediate_dir = source_dir
+                else:
+                    # The returned copy must outlive this call, in a private location.
+                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
+                    intermediate_dir = private_dir
+            stem = os.path.splitext(os.path.basename(onnx_path))[0]
+            loaded_path = save_intermediate_onnx(
+                onnx_model,
+                os.path.join(intermediate_dir, f"{stem}{suffix or '_inferred'}.onnx"),
+                use_external_data_format,
+                generated,
+            )
+        onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
+    except BaseException:
+        for path in generated:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+        if private_dir is not None:
+            with contextlib.suppress(OSError):
+                os.rmdir(private_dir)
+        raise
+    if intermediate_generated_files is not None:
+        intermediate_generated_files.extend(generated)
 
     return (
         onnx_model,

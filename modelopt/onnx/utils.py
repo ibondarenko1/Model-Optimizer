@@ -941,7 +941,7 @@ def save_intermediate_onnx(
     while True:
         if not os.path.lexists(path + "_data"):
             try:
-                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                 break
             except FileExistsError:
                 pass
