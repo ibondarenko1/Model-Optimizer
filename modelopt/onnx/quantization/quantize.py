@@ -37,8 +37,9 @@ import os
 import platform
 import shutil
 import tempfile
+import warnings
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -521,15 +522,17 @@ def _retain_intermediates(work: Path, destination: Path) -> bool:
         # exclusive and never expose a partial copy, even if space runs out.
         for src in sorted(files, key=lambda p: p.suffix == ".onnx"):
             dst = destination / src.name
-            os.link(src, dst)
             linked.append((src, dst))
-    except OSError:
-        # A competing writer claimed a name or the filesystem cannot link.
-        # Only undo links to our own files. The complete originals stay in work.
+            os.link(src, dst)
+    except BaseException as exc:
+        # Roll back even on interruption. Only remove links that still point
+        # to our files, leaving the complete originals in the workspace.
         for src, dst in reversed(linked):
             with suppress(FileNotFoundError):
                 if src.samefile(dst):
                     dst.unlink()
+        if not isinstance(exc, OSError):
+            raise
         return False
     return True
 
@@ -578,13 +581,18 @@ def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
     work = root / "files"
     lock = root / _WORKSPACE_LOCK
     try:
-        with FileLock(lock), ExitStack() as cleanup:
+        with FileLock(lock):
             work.mkdir()
-            cleanup.callback(shutil.rmtree, work)
-            yield str(work)
-            if keep and not _retain_intermediates(work, destination):
-                cleanup.pop_all()
-                logger.info(f"Retaining intermediate models in {work}")
+            remove = not keep
+            try:
+                yield str(work)
+                if keep:
+                    remove = _retain_intermediates(work, destination)
+            finally:
+                if remove:
+                    shutil.rmtree(work)
+                else:
+                    logger.info(f"Retaining intermediate models in {work}")
     finally:
         lock.unlink(missing_ok=True)
         with suppress(OSError):
@@ -699,7 +707,7 @@ def quantize(
         output_path:
             Output filename to save the quantized ONNX model.
             If None, save beside the input with a .quant suffix. For a read-only input
-            directory, the log identifies a private writable directory for the result.
+            directory, a warning identifies the private output path.
         log_level:
             Log level. One of 'DEBUG', 'INFO', 'WARNING', 'ERROR'.
         log_file:
@@ -862,12 +870,19 @@ def quantize(
     onnx_path = _resolve_model_parent(onnx_path)
     if not output_path:
         output_dir = os.path.dirname(onnx_path)
-        if not os.access(output_dir, os.W_OK):
-            # The result must outlive the disposable quantization workspace.
-            output_dir = tempfile.mkdtemp(prefix="modelopt_output_")
         model_name = os.path.splitext(os.path.basename(onnx_path))[0]
-        output_path = os.path.join(output_dir, f"{model_name}.quant.onnx")
-        logger.info(f"No output path specified, save quantized model to {output_path}")
+        filename = f"{model_name}.quant.onnx"
+        if os.access(output_dir, os.W_OK):
+            output_path = os.path.join(output_dir, filename)
+            logger.info(f"No output path specified, save quantized model to {output_path}")
+        else:
+            # This location must be discoverable even when INFO logging is off.
+            output_path = os.path.join(tempfile.mkdtemp(prefix="modelopt_output_"), filename)
+            warnings.warn(
+                f"Input directory is read-only. Using output path {output_path}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     else:
         output_path = _resolve_model_parent(output_path)
         output_dir = os.path.dirname(output_path)

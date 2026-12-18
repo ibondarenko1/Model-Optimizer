@@ -410,7 +410,10 @@ def _load_onnx_model(
     # Path-based inference supports large models. Its default destination is the
     # source itself, so write elsewhere and resolve relative weights at the source.
     source_dir = os.path.realpath(os.path.dirname(onnx_path) or os.curdir)
-    with tempfile.TemporaryDirectory(prefix="modelopt_infer_", dir=intermediate_dir) as tmp_dir:
+    inference_dir = intermediate_dir
+    if inference_dir is None and os.access(source_dir, os.W_OK):
+        inference_dir = source_dir
+    with tempfile.TemporaryDirectory(prefix="modelopt_infer_", dir=inference_dir) as tmp_dir:
         inferred_path = os.path.join(tmp_dir, "inferred.onnx")
         onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
         onnx_model = onnx.load(inferred_path, load_external_data=False)
