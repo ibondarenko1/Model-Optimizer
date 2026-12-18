@@ -15,6 +15,7 @@
 
 """Node selection and runtime probes for calibrated ONNX quantization."""
 
+import os
 from collections.abc import Sequence
 from functools import reduce
 
@@ -112,7 +113,7 @@ def get_extended_model_outputs(
     if use_external_data_format:
         extended_onnx_path = save_intermediate_onnx(
             extended_model,
-            onnx_path.replace(".onnx", "_extended.onnx"),
+            os.path.splitext(onnx_path)[0] + "_extended.onnx",
             save_as_external_data=True,
             intermediate_files=intermediate_generated_files,
         )
