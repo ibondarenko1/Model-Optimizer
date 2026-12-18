@@ -252,6 +252,34 @@ def test_load_onnx_model_preserves_inferred_shapes_without_sibling_write(
         np.testing.assert_allclose(session.run(None, {"x": values})[0], expected)
 
 
+@pytest.mark.parametrize("failed_prefix", ["modelopt_infer_", "modelopt_model_"])
+def test_loader_retries_source_directory_allocation(tmp_path, monkeypatch, failed_prefix):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    models = tmp_path / "models"
+    models.mkdir()
+    source = _save_model_with_unnamed_output(models)
+    original = source.read_bytes()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path))
+    mkdtemp = trt_utils.tempfile.mkdtemp
+    failed = []
+
+    def allocate(suffix=None, prefix=None, dir=None):
+        if prefix == failed_prefix and dir is not None and Path(dir) == models:
+            failed.append(prefix)
+            raise OSError("source directory quota exhausted")
+        return mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(trt_utils.tempfile, "mkdtemp", allocate)
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
+
+    assert failed == [failed_prefix]
+    assert Path(saved).parent.parent == tmp_path
+    assert source.read_bytes() == original
+    assert list(models.iterdir()) == [source]
+    assert not list(tmp_path.glob("modelopt_infer_*"))
+    onnx.checker.check_model(saved)
+
+
 def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "missing"))
@@ -286,6 +314,17 @@ def test_workspace_allows_output_outside_disposable_subtree(tmp_path):
             target.write_bytes(b"independent result")
 
     assert target.read_bytes() == b"independent result"
+
+
+@pytest.mark.parametrize("option", ["autotune_output_dir", "autotune_state_file"])
+def test_autotune_cannot_save_checkpoints_in_another_workspace(tmp_path, monkeypatch, option):
+    source = _save_model(tmp_path, opset=19)
+    preprocess = Mock(side_effect=AssertionError("invalid checkpoint reached preprocessing"))
+    monkeypatch.setattr(quantize_module, "_preprocess_onnx", preprocess)
+    with quantize_module._quantization_workspace(str(tmp_path / "other.onnx"), False) as work:
+        path = Path(work) / "run" / "state.yaml" if option == "autotune_state_file" else Path(work)
+        with pytest.raises(ValueError, match="workspace"):
+            quantize(str(source), autotune=True, **{option: str(path)})
 
 
 def test_quantize_read_only_default_output(tmp_path, read_only_models):
@@ -382,7 +421,7 @@ def test_unchanged_model_uses_file_backed_trt_inspection_in_workspace(tmp_path, 
         assert Path(loaded_path).parent == Path(work)
 
 
-def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, monkeypatch):
+def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, monkeypatch, recwarn):
     link = os.link
 
     def publish(src, dst):
@@ -397,6 +436,7 @@ def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, mo
         (work / "stage.onnx").write_bytes(b"model")
         (work / "stage.onnx_data").write_bytes(b"weights")
 
+    assert str(work) in str(recwarn.pop(RuntimeWarning).message)
     assert (tmp_path / "stage.onnx").read_bytes() == b"other model"
     assert not (tmp_path / "stage.onnx_data").exists()
     assert (work / "stage.onnx").read_bytes() == b"model"
