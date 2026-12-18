@@ -75,7 +75,11 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import _load_onnx_model, interpret_trt_plugins_precision_flag
+from modelopt.onnx.trt_utils import (
+    _STORAGE_FULL,
+    _load_onnx_model,
+    interpret_trt_plugins_precision_flag,
+)
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -170,16 +174,31 @@ def _preprocess_onnx(
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
-    # Load the model and weights
-    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format, trt_unavailable = (
-        _load_onnx_model(
+    def load(directory: str | None):
+        return _load_onnx_model(
             onnx_path,
             trt_plugins,
             override_shapes,
             use_external_data_format,
             loader_files if loader_files is not None else intermediate_generated_files,
             allow_cpu_fallback=allow_cpu_fallback,
+            intermediate_dir=directory,
         )
+
+    try:
+        loaded = load(None)
+    except OSError as exc:
+        # The standalone loader has tried the source and system temp volumes.
+        # Only quantize knows about the separate, private output workspace.
+        if (
+            exc.errno not in _STORAGE_FULL
+            or not isinstance(intermediate_generated_files, _CalibrationFiles)
+            or not intermediate_generated_files.directory
+        ):
+            raise
+        loaded = load(intermediate_generated_files.directory)
+    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format, trt_unavailable = (
+        loaded
     )
 
     # Clear stale type metadata to prevent type check failures in ORT
@@ -815,7 +834,7 @@ def quantize(
     # The loader may hand off a private model before preprocessing fails.
     # Keep its files separate from the caller's output and other intermediates.
     loader_files: list[str] = []
-    intermediate_generated_files: list[str] = []
+    intermediate_generated_files: list[str] = _CalibrationFiles()
     scratch = None
     try:
         # A second conversion can publish a final result under any conventional
