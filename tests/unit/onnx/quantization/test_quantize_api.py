@@ -370,6 +370,7 @@ def test_quantize_infers_input_profiles_after_ep_support_update(monkeypatch, tmp
         quantize_mode,
         opset,
         allow_cpu_fallback=False,
+        intermediate_generated_files=None,
     ):
         return onnx_path, object(), [], True, False, False, {}, {}, False
 

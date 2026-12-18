@@ -36,7 +36,6 @@ import errno
 import math
 import os
 import platform
-import shutil
 import tempfile
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -163,9 +162,11 @@ def _preprocess_onnx(
     quantize_mode: str = "int8",
     opset: int | None = None,
     allow_cpu_fallback: bool = False,
+    intermediate_generated_files: list[str] | None = None,
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
-    intermediate_generated_files = []
+    if intermediate_generated_files is None:
+        intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
@@ -511,9 +512,8 @@ _WORKSPACE_PREFIX = "modelopt_quantize_"
 _WORKSPACE_LOCK = ".modelopt-quantization.lock"
 
 
-def _retain_intermediates(work: Path, destination: Path) -> bool:
+def _retain_intermediates(files: list[Path], destination: Path) -> bool:
     """Link the completed set beside the output, or keep it together in its own directory."""
-    files = [p for p in work.iterdir() if p.is_file()]
     if any(os.path.lexists(destination / p.name) for p in files):
         return False
 
@@ -563,7 +563,7 @@ def _check_publication_path(path: Path) -> None:
 
 @contextmanager
 def _quantization_workspace(
-    output_path: str, keep: bool, *, use_temp: bool = False
+    output_path: str, keep: bool, generated: list[str], *, use_temp: bool = False
 ) -> Iterator[str]:
     """Keep every live intermediate private, even when copies will be retained."""
     output = Path(output_path)
@@ -591,7 +591,12 @@ def _quantization_workspace(
             try:
                 yield str(work)
                 if keep:
-                    remove = _retain_intermediates(work, destination)
+                    files = [
+                        Path(path)
+                        for path in generated
+                        if Path(path).parent == work and os.path.isfile(path)
+                    ]
+                    remove = _retain_intermediates(files, destination)
             except BaseException:
                 if keep:
                     logger.error(f"Retaining intermediate models in {work}")
@@ -603,7 +608,13 @@ def _quantization_workspace(
                     )
             finally:
                 if remove:
-                    shutil.rmtree(work)
+                    # Another process can place a checkpoint or log here. Only
+                    # the files registered by this conversion belong to it.
+                    for path in map(Path, generated):
+                        if path.parent == work:
+                            path.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        work.rmdir()
     finally:
         lock.unlink(missing_ok=True)
         with suppress(OSError):
@@ -901,11 +912,12 @@ def quantize(
         else:
             # This location must be discoverable even when INFO logging is off.
             output_path = os.path.join(tempfile.mkdtemp(prefix="modelopt_output_"), filename)
-            warnings.warn(
-                f"Input directory is read-only. Using output path {output_path}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            message = f"Input directory is read-only. Using output path {output_path}"
+            try:
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+            except RuntimeWarning:
+                # A strict warning filter must not prevent conversion.
+                logger.warning(message)
     else:
         output_path = _resolve_model_parent(output_path)
         output_dir = os.path.dirname(output_path)
@@ -925,9 +937,10 @@ def quantize(
         for use_temp in (False, True):
             try:
                 with ExitStack() as attempt:
+                    generated: list[str] = []
                     work_dir = attempt.enter_context(
                         _quantization_workspace(
-                            output_path, keep_intermediate_files, use_temp=use_temp
+                            output_path, keep_intermediate_files, generated, use_temp=use_temp
                         )
                     )
                     prepared = _preprocess_onnx(
@@ -942,6 +955,7 @@ def quantize(
                         quantize_mode,
                         opset,
                         allow_cpu_fallback=allow_cpu_fallback,
+                        intermediate_generated_files=generated,
                     )
                     active.enter_context(attempt.pop_all())
                 break
