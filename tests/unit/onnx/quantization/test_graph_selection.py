@@ -583,11 +583,12 @@ def test_find_nodes_from_matmul_to_exclude_symbolic(tmp_path):
     assert find_nodes_from_mha_to_exclude(str(model_path), nodes_to_exclude=["keep"]) == ["keep"]
 
 
-def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path):
+@pytest.mark.parametrize("columns", [8, 32])
+def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path, columns):
     """The extended copy saved for the inference must reach the caller's empty cleanup list."""
     inp_a = helper.make_tensor_value_info("A", TensorProto.FLOAT, [4, 8])
-    out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4, 32])
-    b_init = helper.make_tensor("B", TensorProto.FLOAT, [8, 32], np.ones(8 * 32).tolist())
+    out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4, columns])
+    b_init = onnx.numpy_helper.from_array(np.ones((8, columns), dtype=np.float32), name="B")
     model = helper.make_model(
         helper.make_graph(
             [helper.make_node("MatMul", ["A", "B"], ["Y"], name="MatMul_0")],
@@ -609,4 +610,7 @@ def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path)
         calibration_data_reader=RandomDataProvider(model_path),
         calibration_eps=["cpu"],
     )
-    assert files == [str(tmp_path / "ext_mm_extended.onnx")]
+    expected = [str(tmp_path / "ext_mm_extended.onnx")]
+    if columns == 32:  # 1024 bytes of weights are saved externally.
+        expected.append(str(tmp_path / "ext_mm_extended.onnx_data"))
+    assert files == expected

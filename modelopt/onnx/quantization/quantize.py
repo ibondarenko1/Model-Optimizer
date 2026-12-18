@@ -1025,13 +1025,11 @@ def quantize(
         outputs = [output_path]
         if use_external_data_format:
             outputs.append(f"{output_path}_data")
-        for file in intermediate_generated_files:
-            paths = [file, file + "_data"] if use_external_data_format else [file]
-            for path in paths:
-                if os.path.exists(path) and not any(
-                    os.path.exists(out) and os.path.samefile(path, out) for out in outputs
-                ):
-                    os.remove(path)
+        for path in intermediate_generated_files:
+            if os.path.exists(path) and not any(
+                os.path.exists(out) and os.path.samefile(path, out) for out in outputs
+            ):
+                os.remove(path)
 
     # Check if the quantized model is valid
     try:

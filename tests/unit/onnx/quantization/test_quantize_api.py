@@ -477,31 +477,38 @@ def test_quantize_opset_handling(
     )
 
 
-def test_quantize_keeps_existing_files_and_the_output(tmp_path):
+@pytest.mark.parametrize(
+    ("output_name", "external"),
+    [("model_named.onnx", False), ("model_named.onnx", True), ("model_named.onnx_data", True)],
+)
+def test_quantize_keeps_existing_files_and_the_output(tmp_path, output_name, external):
+    # Keep the weights large enough to use an external file even after INT8 quantization.
+    weights = onnx.numpy_helper.from_array(torch.full((32, 32), 0.5).numpy(), name="w")
     graph = helper.make_graph(
         [helper.make_node("MatMul", ["x", "w"], ["y"])],
         "matmul",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
-        initializer=[helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.5] * 64)],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 32])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 32])],
+        initializer=[weights],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
     onnx.save(model, tmp_path / "model.onnx")
-    # A file named like the opset-upgraded copy, and an output named like the node-named copy.
     (tmp_path / "model_opset19.onnx").write_bytes(b"user file")
-    output_path = tmp_path / "model_named.onnx"
+    output_path = tmp_path / output_name
 
     moq.quantize(
-        str(tmp_path / "model.onnx"), calibration_eps=["cpu"], output_path=str(output_path)
+        str(tmp_path / "model.onnx"),
+        calibration_eps=["cpu"],
+        output_path=str(output_path),
+        use_external_data_format=external,
     )
 
     assert (tmp_path / "model_opset19.onnx").read_bytes() == b"user file"
     onnx.checker.check_model(str(output_path))
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "model.onnx",
-        "model_named.onnx",
-        "model_opset19.onnx",
-    ]
+    expected = {"model.onnx", "model_opset19.onnx", output_name}
+    if external:
+        expected.add(output_name + "_data")
+    assert {p.name for p in tmp_path.iterdir()} == expected
 
 
 def test_quantize_keeps_an_output_reached_through_a_linked_directory(tmp_path):

@@ -930,7 +930,7 @@ def save_intermediate_onnx(
     exists. The name is claimed with an exclusive create, so another run cannot get it too.
 
     Returns:
-        The path the copy was saved to, also appended to ``intermediate_files``.
+        The saved model path. The cleanup list receives the model and any external weights.
     """
     stem, ext = os.path.splitext(onnx_path)
     path, n = onnx_path, 0
@@ -946,6 +946,8 @@ def save_intermediate_onnx(
     save_onnx(model, path, save_as_external_data)
     if intermediate_files is not None:
         intermediate_files.append(path)
+        if os.path.exists(path + "_data"):
+            intermediate_files.append(path + "_data")
     return path
 
 
