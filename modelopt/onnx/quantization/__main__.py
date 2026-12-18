@@ -241,9 +241,8 @@ def get_parser() -> argparse.ArgumentParser:
         "--output_path",
         type=str,
         help=(
-            "Output filename for the converted ONNX model. Defaults to <name>.quant.onnx "
-            "beside the input. For a read-only input directory, a warning reports the "
-            "private output path."
+            "Output filename to save the converted ONNX model. If None, save it in the same dir as "
+            "the original ONNX model with an appropriate suffix."
         ),
     )
     argparser.add_argument(
