@@ -145,10 +145,22 @@ def _requires_file_backed_parse(model: onnx.ModelProto) -> bool:
         return True
 
 
+def _model_scratch(prefix: str, parent: str | None) -> tempfile.TemporaryDirectory:
+    """Retry directory allocation on the system volume if the preferred one is full."""
+    try:
+        return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+    except OSError:
+        if parent is None:
+            raise
+        return tempfile.TemporaryDirectory(prefix=prefix)
+
+
 def get_custom_layers(
     onnx_path: str | onnx.ModelProto,
     trt_plugins: list[str] | None,
     strongly_typed: bool = False,
+    *,
+    temporary_dir: str | None = None,
 ) -> tuple[list[str], dict]:
     """Gets custom layers in ONNX model.
 
@@ -156,6 +168,7 @@ def get_custom_layers(
         onnx_path: Path or ModelProto of the input ONNX model.
         trt_plugins: list with paths to custom TensorRT plugins.
         strongly_typed: Boolean indicating whether to run TensorRT inference in stronglyTyped mode or not.
+        temporary_dir: Preferred parent for file-backed inspection of a large in-memory model.
 
     Returns:
         List of custom layers.
@@ -206,7 +219,7 @@ def get_custom_layers(
     if isinstance(onnx_path, str):
         parse_ok = parser.parse_from_file(onnx_path)
     elif _requires_file_backed_parse(onnx_path):
-        with tempfile.TemporaryDirectory(prefix="modelopt_trt_") as tmpdir:
+        with _model_scratch("modelopt_trt_", temporary_dir) as tmpdir:
             model_path = os.path.join(tmpdir, "model.onnx")
             # Deep-copy so externalization doesn't strip weights from the caller's model.
             model_copy = copy.deepcopy(onnx_path)
@@ -413,16 +426,10 @@ def _load_onnx_model(
     inference_dir = intermediate_dir
     if inference_dir is None and os.access(source_dir, os.W_OK):
         inference_dir = source_dir
-    # A writable volume can still be out of inodes or over quota. Retry only
-    # directory creation, never a failed ONNX read or inference operation.
-    try:
-        scratch = tempfile.TemporaryDirectory(prefix="modelopt_infer_", dir=inference_dir)
-    except OSError:
-        if inference_dir is None:
-            raise
-        inference_dir = None
-        scratch = tempfile.TemporaryDirectory(prefix="modelopt_infer_")
-    with scratch as tmp_dir:
+    with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
+        # Reuse the volume that accepted the scratch directory, including
+        # when the preferred volume was writable but over quota.
+        inference_dir = os.path.dirname(tmp_dir)
         inferred_path = os.path.join(tmp_dir, "inferred.onnx")
         onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
         onnx_model = onnx.load(inferred_path, load_external_data=False)
@@ -477,10 +484,12 @@ def _load_onnx_model(
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
         try:
-            custom_layers, all_tensor_info = get_custom_layers(
-                onnx_model if shapes_overridden or inferred_changed else onnx_path,
-                trt_plugins,
-            )
+            if shapes_overridden or inferred_changed:
+                custom_layers, all_tensor_info = get_custom_layers(
+                    onnx_model, trt_plugins, temporary_dir=inference_dir
+                )
+            else:
+                custom_layers, all_tensor_info = get_custom_layers(onnx_path, trt_plugins)
         except _TensorRTUnavailableError as e:
             if not allow_cpu_fallback or trt_plugins is not None:
                 raise
@@ -524,7 +533,7 @@ def _load_onnx_model(
                 try:
                     private_dir = tempfile.mkdtemp(prefix="modelopt_model_", dir=inference_dir)
                 except OSError:
-                    if inference_dir is None:
+                    if inference_dir == tempfile.gettempdir():
                         raise
                     private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
                 intermediate_dir = private_dir
