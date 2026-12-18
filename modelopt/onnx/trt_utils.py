@@ -435,6 +435,10 @@ def _load_onnx_model(
             parent = os.path.dirname(tmp_dir)
             inferred_path = os.path.join(tmp_dir, "inferred.onnx")
             try:
+                # Reserve the output here so a native stream failure cannot
+                # hide ENOSPC or EDQUOT behind a later FileNotFoundError.
+                with open(inferred_path, "xb"):
+                    pass
                 onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
             except OSError as exc:
                 # Standalone inference may run out of space after directory creation.

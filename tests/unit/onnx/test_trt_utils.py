@@ -297,6 +297,27 @@ def test_loader_retries_source_directory_allocation(tmp_path, monkeypatch, faile
     onnx.checker.check_model(saved)
 
 
+def test_loader_reserves_inference_output_before_native_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    models = tmp_path / "models"
+    models.mkdir()
+    source = _save_model_with_unnamed_output(models)
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path))
+    attempts = []
+
+    def reserve(path, mode):
+        attempts.append(Path(path).parent.parent)
+        if attempts[-1] == models:
+            raise OSError(errno.ENOSPC, "no inodes left", path)
+        return open(path, mode)
+
+    monkeypatch.setattr(trt_utils, "open", reserve, raising=False)
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
+    assert attempts == [models, tmp_path]
+    assert list(models.iterdir()) == [source]
+    onnx.checker.check_model(saved)
+
+
 def test_standalone_loader_retries_full_inference_write(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     models = tmp_path / "models"
