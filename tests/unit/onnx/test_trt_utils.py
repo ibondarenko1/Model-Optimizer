@@ -86,8 +86,8 @@ def _save_model(
     return path
 
 
-def _save_model_with_unnamed_output(tmp_path, name="model.pb", external=False):
-    weight = numpy_helper.from_array(np.full((2, 3), 2, dtype=np.float32), "weight")
+def _save_model_with_unnamed_output(tmp_path, name="model.pb", external=False, weight_value=2):
+    weight = numpy_helper.from_array(np.full((2, 3), weight_value, dtype=np.float32), "weight")
     graph = helper.make_graph(
         [helper.make_node("Add", ["x", "weight"], ["y"])],
         "add",
@@ -268,22 +268,29 @@ def test_quantize_ignores_marker_in_unrelated_ancestor(tmp_path, monkeypatch):
     (tmp_path / ".modelopt-quantization-workspace").touch()
     models = tmp_path / "modelopt_quantize_stale"
     models.mkdir()
-    (models / ".modelopt-quantization.lock").touch()
+    marker = models / ".modelopt-quantization.lock"
+    marker.write_bytes(b"unrelated file")
     source = _save_model(models, opset=19)
     quantize(str(source), calibration_eps=["cpu"], override_shapes="x:2x4")
     onnx.checker.check_model(str(models / "model.quant.onnx"))
+    assert marker.read_bytes() == b"unrelated file"
 
 
-def test_quantize_refuses_to_publish_inside_another_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "export-subdirectory"])
+def test_quantize_refuses_to_publish_inside_another_run(tmp_path, monkeypatch, nested):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)
     original = source.read_bytes()
     intermediates = []
 
     def publish_inside_workspace(model_path, *_):
-        intermediates.append(Path(model_path))
-        assert Path(model_path).parent != tmp_path
-        quantize(str(source), calibration_eps=["cpu"], output_path=model_path)
+        output = Path(model_path)
+        if nested:
+            output = output.parent / "export" / output.name
+            output.parent.mkdir()
+        intermediates.append(output)
+        assert output.parent != tmp_path
+        quantize(str(source), calibration_eps=["cpu"], output_path=str(output))
 
     monkeypatch.setattr(quantize_module, "validate_op_types_spelling", publish_inside_workspace)
     with pytest.raises(ValueError, match="workspace"):
@@ -292,6 +299,70 @@ def test_quantize_refuses_to_publish_inside_another_run(tmp_path, monkeypatch):
     assert source.read_bytes() == original
     assert len(intermediates) == 1
     assert not intermediates[0].parent.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX symlink traversal")
+def test_quantize_uses_symlinked_source_with_parent_traversal(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "nested").mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    source = _save_model_with_unnamed_output(source_dir, name="model.onnx", external=True)
+    other = _save_model_with_unnamed_output(
+        other_dir, name="model.onnx", external=True, weight_value=7
+    )
+    other_original = other.read_bytes()
+    alias = other_dir / "link"
+    alias.symlink_to(source_dir / "nested", target_is_directory=True)
+    source_via_alias = alias / ".." / "model.onnx"
+    destination = alias / ".." / "result.onnx"
+
+    assert source_via_alias.resolve() == source.resolve()
+    quantize(str(source_via_alias), calibration_eps=["cpu"], output_path=str(destination))
+
+    assert destination.resolve() == source_dir / "result.onnx"
+    assert destination.resolve().is_file()
+    assert not (other_dir / "result.onnx").exists()
+    assert other.read_bytes() == other_original
+    session = ort.InferenceSession(str(destination), providers=["CPUExecutionProvider"])
+    values = np.zeros((2, 3), dtype=np.float32)
+    np.testing.assert_allclose(session.run(None, {"x": values})[0], np.full((2, 3), 2))
+
+
+def test_unchanged_model_uses_file_backed_trt_inspection_in_workspace(tmp_path, monkeypatch):
+    source = _save_model(tmp_path, opset=19)
+    inspect = Mock(return_value=([], {}))
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", True)
+    monkeypatch.setattr(trt_utils.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(trt_utils, "get_custom_layers", inspect)
+    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False) as work:
+        assert Path(work).is_relative_to(tmp_path)
+        _, _, _, loaded_path, _, _ = trt_utils._load_onnx_model(str(source), intermediate_dir=work)
+        inspect.assert_called_once_with(str(source), None)
+        assert Path(loaded_path).parent == Path(work)
+
+
+def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, monkeypatch):
+    link = os.link
+
+    def publish(src, dst):
+        if src.name == "stage.onnx":
+            dst.write_bytes(b"other model")
+            raise FileExistsError
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", publish)
+    with quantize_module._quantization_workspace(str(tmp_path / "result.onnx"), True) as path:
+        work = Path(path)
+        (work / "stage.onnx").write_bytes(b"model")
+        (work / "stage.onnx_data").write_bytes(b"weights")
+
+    assert (tmp_path / "stage.onnx").read_bytes() == b"other model"
+    assert not (tmp_path / "stage.onnx_data").exists()
+    assert (work / "stage.onnx").read_bytes() == b"model"
+    assert (work / "stage.onnx_data").read_bytes() == b"weights"
 
 
 def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, monkeypatch):
