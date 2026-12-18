@@ -413,7 +413,16 @@ def _load_onnx_model(
     inference_dir = intermediate_dir
     if inference_dir is None and os.access(source_dir, os.W_OK):
         inference_dir = source_dir
-    with tempfile.TemporaryDirectory(prefix="modelopt_infer_", dir=inference_dir) as tmp_dir:
+    # A writable volume can still be out of inodes or over quota. Retry only
+    # directory creation, never a failed ONNX read or inference operation.
+    try:
+        scratch = tempfile.TemporaryDirectory(prefix="modelopt_infer_", dir=inference_dir)
+    except OSError:
+        if inference_dir is None:
+            raise
+        inference_dir = None
+        scratch = tempfile.TemporaryDirectory(prefix="modelopt_infer_")
+    with scratch as tmp_dir:
         inferred_path = os.path.join(tmp_dir, "inferred.onnx")
         onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
         onnx_model = onnx.load(inferred_path, load_external_data=False)
@@ -512,7 +521,12 @@ def _load_onnx_model(
             if intermediate_dir is None:
                 # A standalone caller needs the returned model after this call.
                 # Isolate the whole set, including any late-created weight file.
-                private_dir = tempfile.mkdtemp(prefix="modelopt_model_", dir=inference_dir)
+                try:
+                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_", dir=inference_dir)
+                except OSError:
+                    if inference_dir is None:
+                        raise
+                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
                 intermediate_dir = private_dir
             stem = os.path.splitext(os.path.basename(onnx_path))[0]
             loaded_path = save_intermediate_onnx(

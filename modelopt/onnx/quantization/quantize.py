@@ -526,7 +526,7 @@ def _resolve_model_parent(path: str) -> str:
 
 def _check_publication_path(path: Path) -> None:
     """Reject direct and nested outputs that another conversion will delete."""
-    targets = (path.parent, path.resolve().parent)
+    targets = (path.parent, path.resolve())
     for parent in {p for target in targets for p in (target, *target.parents)}:
         if parent.name != "files" or not parent.parent.name.startswith(_WORKSPACE_PREFIX):
             continue
@@ -570,11 +570,18 @@ def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
                 yield str(work)
                 if keep:
                     remove = _retain_intermediates(work, destination)
+            except BaseException:
+                if keep:
+                    logger.error(f"Retaining intermediate models in {work}")
+                raise
+            else:
+                if not remove:
+                    warnings.warn(
+                        f"Retaining intermediate models in {work}", RuntimeWarning, stacklevel=3
+                    )
             finally:
                 if remove:
                     shutil.rmtree(work)
-                else:
-                    logger.info(f"Retaining intermediate models in {work}")
     finally:
         lock.unlink(missing_ok=True)
         with suppress(OSError):
@@ -685,7 +692,7 @@ def quantize(
             If True, separate data path will be used to store the weights of the quantized model.
         keep_intermediate_files:
             If True, retain intermediate files after conversion. On name collisions or
-            filesystems without hard links, the log identifies the retained directory.
+            filesystems without hard links, a warning identifies the retained directory.
         output_path:
             Output filename to save the quantized ONNX model.
             If None, save beside the input with a .quant suffix. For a read-only input
@@ -837,8 +844,15 @@ def quantize(
             "Remove --trt_plugins or select the classic TensorRT EP."
         )
 
-    if autotune and autotune_verbose:
-        log_level = "DEBUG"
+    if autotune:
+        if autotune_output_dir is not None:
+            _check_publication_path(Path(autotune_output_dir))
+        if autotune_state_file is not None:
+            _check_publication_path(Path(autotune_state_file))
+        elif autotune_output_dir is not None:
+            _check_publication_path(Path(autotune_output_dir) / "autotuner_state.yaml")
+        if autotune_verbose:
+            log_level = "DEBUG"
     configure_logging(log_level.upper(), log_file)
     logger.info(f"Starting quantization process for model: {onnx_path}")
     logger.info(f"Quantization mode: {quantize_mode}")
