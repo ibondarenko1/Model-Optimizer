@@ -38,7 +38,7 @@ import platform
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -490,40 +490,45 @@ _WORKSPACE_PREFIX = "modelopt_quantize_"
 _WORKSPACE_LOCK = ".modelopt-quantization.lock"
 
 
-def _retain_intermediates(work: Path, destination: Path) -> None:
-    """Export completed files together so relative weight paths stay valid."""
-    files = [p for p in work.iterdir() if p.name != _WORKSPACE_LOCK and p.is_file()]
-    # Never replace an existing file, including the requested output. Keep the
-    # complete set together in a separate directory if any basename is occupied.
+def _retain_intermediates(work: Path, destination: Path) -> bool:
+    """Link the completed set beside the output, or keep it together in its own directory."""
+    files = [p for p in work.iterdir() if p.is_file()]
     if any(os.path.lexists(destination / p.name) for p in files):
-        destination = Path(tempfile.mkdtemp(prefix="modelopt_intermediates_", dir=destination))
-        logger.info(f"Retaining intermediate models in {destination}")
-    for src in sorted(files, key=lambda p: p.suffix == ".onnx"):
-        dst = destination / src.name
-        try:
-            # The workspace is on the destination filesystem and is removed on exit.
+        return False
+
+    linked = []
+    try:
+        # Install the weights before models that reference them. Hard links are
+        # exclusive and never expose a partial copy, even if space runs out.
+        for src in sorted(files, key=lambda p: p.suffix == ".onnx"):
+            dst = destination / src.name
             os.link(src, dst)
-        except FileExistsError:
-            raise
-        except OSError:
-            # Some filesystems do not support hard links.
-            with src.open("rb") as source, dst.open("xb") as target:
-                shutil.copyfileobj(source, target)
+            linked.append((src, dst))
+    except OSError:
+        # A competing writer claimed a name or the filesystem cannot link.
+        # Only undo links to our own files. The complete originals stay in work.
+        for src, dst in reversed(linked):
+            with suppress(FileNotFoundError):
+                if src.samefile(dst):
+                    dst.unlink()
+        return False
+    return True
 
 
-@contextmanager
-def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
-    """Keep every live intermediate private, even when copies will be retained."""
-    output = Path(output_path)
-    destination = output.parent.resolve()
-    # A symlink can put the model and its weights in different directories.
-    for parent in {
-        destination,
-        output.resolve().parent,
-        Path(output_path + "_data").resolve().parent,
-    }:
+def _resolve_model_parent(path: str) -> str:
+    """Resolve symlinks before '..' without following a final filename symlink."""
+    model = Path(path)
+    return str(model.parent.resolve() / model.name)
+
+
+def _check_publication_path(path: Path) -> None:
+    """Reject direct and nested outputs that another conversion will delete."""
+    targets = (path.parent, path.resolve().parent)
+    for parent in {p for target in targets for p in (target, *target.parents)}:
+        if not parent.name.startswith(_WORKSPACE_PREFIX):
+            continue
         lock = parent / _WORKSPACE_LOCK
-        if parent.name.startswith(_WORKSPACE_PREFIX) and lock.is_file():
+        if (parent / "files").is_dir() and lock.is_file():
             try:
                 with FileLock(lock, timeout=0):
                     pass  # An abandoned workspace has no active owner.
@@ -532,14 +537,39 @@ def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
                     "Cannot publish a model inside an active quantization workspace"
                 ) from exc
 
-    with tempfile.TemporaryDirectory(
-        prefix=_WORKSPACE_PREFIX, dir=destination if keep else None
-    ) as directory:
-        work = Path(directory)
-        with FileLock(work / _WORKSPACE_LOCK):
-            yield directory
-            if keep:
-                _retain_intermediates(work, destination)
+
+@contextmanager
+def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
+    """Keep every live intermediate private, even when copies will be retained."""
+    output = Path(output_path)
+    _check_publication_path(output)
+    destination = output.parent
+    # The input and an existing output can be readable/writable even when
+    # the output directory disallows creating siblings.
+    parent_dir = destination if os.access(destination, os.W_OK) else None
+    try:
+        root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=parent_dir))
+    except PermissionError:
+        if parent_dir is None:
+            raise
+        root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
+
+    # Keep the lock outside the files it protects so cleanup finishes while
+    # the lock is still held, including on Windows.
+    work = root / "files"
+    lock = root / _WORKSPACE_LOCK
+    try:
+        with FileLock(lock), ExitStack() as cleanup:
+            work.mkdir()
+            cleanup.callback(shutil.rmtree, work)
+            yield str(work)
+            if keep and not _retain_intermediates(work, destination):
+                cleanup.pop_all()
+                logger.info(f"Retaining intermediate models in {work}")
+    finally:
+        lock.unlink(missing_ok=True)
+        with suppress(OSError):
+            root.rmdir()  # Leave retained files and any new arrivals untouched.
 
 
 def quantize(
@@ -645,8 +675,8 @@ def quantize(
         use_external_data_format:
             If True, separate data path will be used to store the weights of the quantized model.
         keep_intermediate_files:
-            If True, retain intermediate files after conversion. If names collide,
-            the complete set is placed in a separate directory beside the output.
+            If True, retain intermediate files after conversion. On name collisions or
+            filesystems without hard links, the log identifies the retained directory.
         output_path:
             Output filename to save the quantized ONNX model.
             If None, save beside the input with a .quant suffix. For a read-only input
@@ -810,7 +840,7 @@ def quantize(
         )
 
     assert onnx_path.endswith((".onnx", ".pb"))
-    onnx_path = os.path.abspath(onnx_path)
+    onnx_path = _resolve_model_parent(onnx_path)
     if not output_path:
         output_dir = os.path.dirname(onnx_path)
         if not os.access(output_dir, os.W_OK):
@@ -820,7 +850,7 @@ def quantize(
         output_path = os.path.join(output_dir, f"{model_name}.quant.onnx")
         logger.info(f"No output path specified, save quantized model to {output_path}")
     else:
-        output_path = os.path.abspath(output_path)
+        output_path = _resolve_model_parent(output_path)
         output_dir = os.path.dirname(output_path)
         assert os.path.isdir(output_dir), f'output directory "{output_dir}" does not exist'
 
@@ -856,6 +886,8 @@ def quantize(
             opset,
             allow_cpu_fallback=allow_cpu_fallback,
         )
+        if use_external_data_format:
+            _check_publication_path(Path(output_path + "_data"))
         if autotune and _has_qdq_site(onnx_model):
             raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
