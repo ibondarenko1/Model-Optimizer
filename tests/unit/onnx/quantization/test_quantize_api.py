@@ -33,6 +33,7 @@ import modelopt.onnx.trt_utils as trt_utils
 from modelopt.onnx.quantization.__main__ import get_parser
 from modelopt.onnx.quantization.autotune import Config, QDQAutotuner
 from modelopt.onnx.quantization.autotune.insertion_points import get_autotuner_quantizable_ops
+from modelopt.onnx.quantization.graph_selection import get_extended_model_outputs
 from modelopt.onnx.utils import get_opset_version
 
 # Mapping of quantization mode to minimum required opset
@@ -121,8 +122,6 @@ def test_quantize_only_removes_registered_copies(tmp_path, monkeypatch):
 
 
 def test_external_probe_cannot_remove_another_conversion_output(tmp_path, monkeypatch):
-    from modelopt.onnx.quantization.graph_selection import get_extended_model_outputs
-
     module = importlib.import_module("modelopt.onnx.quantization.quantize")
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     model, _ = _make_guard_models()

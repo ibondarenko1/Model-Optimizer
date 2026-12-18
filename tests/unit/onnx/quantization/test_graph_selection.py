@@ -24,6 +24,7 @@ from onnxruntime.quantization.calibrate import CalibrationDataReader
 
 from modelopt.onnx.quantization.calib_utils import RandomDataProvider
 from modelopt.onnx.quantization.graph_selection import (
+    _CalibrationFiles,
     _exclude_matmuls_by_inference,
     _exclude_matmuls_by_shape_inference,
     _get_inp_b_k_dim,
@@ -584,8 +585,9 @@ def test_find_nodes_from_matmul_to_exclude_symbolic(tmp_path):
 
 
 @pytest.mark.parametrize("columns", [8, 32])
-def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path, columns):
-    """The extended copy saved for the inference must reach the caller's empty cleanup list."""
+@pytest.mark.parametrize("managed", [False, True])
+def test_matmul_probe_cleanup_is_private(tmp_path, columns, managed):
+    """Only a quantization workspace can register a probe for later cleanup."""
     inp_a = helper.make_tensor_value_info("A", TensorProto.FLOAT, [4, 8])
     out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4, columns])
     b_init = onnx.numpy_helper.from_array(np.ones((8, columns), dtype=np.float32), name="B")
@@ -602,7 +604,11 @@ def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path,
     model_path = str(tmp_path / "ext_mm.onnx")
     onnx.save(model, model_path)
 
-    files = []
+    existing = tmp_path / "ext_mm_extended.onnx"
+    existing.write_bytes(b"another model")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    files = _CalibrationFiles(str(workspace)) if managed else []
     find_nodes_from_matmul_to_exclude(
         model_path,
         use_external_data_format=True,
@@ -610,7 +616,14 @@ def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path,
         calibration_data_reader=RandomDataProvider(model_path),
         calibration_eps=["cpu"],
     )
-    expected = [str(tmp_path / "ext_mm_extended.onnx")]
-    if columns == 32:  # 1024 bytes of weights are saved externally.
-        expected.append(str(tmp_path / "ext_mm_extended.onnx_data"))
-    assert files == expected
+    assert existing.read_bytes() == b"another model"
+    if managed:
+        expected = [str(workspace / "ext_mm_extended.onnx")]
+        if columns == 32:  # 1024 bytes of weights are saved externally.
+            expected.append(str(workspace / "ext_mm_extended.onnx_data"))
+        assert files == expected
+    else:
+        # A later output may take any numbered sibling name. Do not hand
+        # the caller a cleanup list that can delete such a result.
+        assert files == []
+        assert set(tmp_path.iterdir()) == {existing, tmp_path / "ext_mm.onnx", workspace}

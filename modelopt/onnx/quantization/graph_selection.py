@@ -16,6 +16,7 @@
 """Node selection and runtime probes for calibrated ONNX quantization."""
 
 import os
+import tempfile
 from collections.abc import Sequence
 from functools import reduce
 
@@ -49,7 +50,7 @@ __all__ = [
 class _CalibrationFiles(list[str]):
     """Record generated files and where probes may write when the source stays in place."""
 
-    def __init__(self, directory: str):
+    def __init__(self, directory: str | None = None):
         super().__init__()
         self.directory = directory
 
@@ -99,13 +100,14 @@ def get_extended_model_outputs(
 
     Args:
         onnx_path:
-            Path to the original onnx model, used for saving the extended model nearby if it is larger than 2GB.
+            Path to the original ONNX model, used to name a file-backed probe.
         extended_model:
             The onnx model with some intermediate tensors marked as model outputs.
         use_external_data_format:
             If True, external data path will be used to store the weights of the intermediate model.
         intermediate_generated_files:
-            List of intermediate generated files that will be deleted after quantization.
+            Quantization tracks probes in its own workspace. Direct calls remove the
+            probe before returning and leave the caller's cleanup list unchanged.
         calibration_data_reader:
             Calibration data reader for running inference.
         calibration_eps:
@@ -117,34 +119,37 @@ def get_extended_model_outputs(
     # Get the first calibration input data.
     inputs = calibration_data_reader.get_first()
 
-    # Initialize ORT session.
-    if use_external_data_format:
-        probe = os.path.splitext(onnx_path)[0] + "_extended.onnx"
-        if isinstance(intermediate_generated_files, _CalibrationFiles):
+    def run(source: str | bytes) -> dict[str, np.ndarray]:
+        session = create_inference_session(
+            source, calibration_eps, input_shapes_profile, trt_rtx_backend
+        )
+        names = [output.name for output in session.get_outputs()]
+        return dict(zip(names, session.run(names, inputs)))
+
+    if not use_external_data_format:
+        return run(extended_model.SerializeToString())
+
+    probe = os.path.splitext(onnx_path)[0] + "_extended.onnx"
+    if isinstance(intermediate_generated_files, _CalibrationFiles):
+        if intermediate_generated_files.directory is not None:
             probe = os.path.join(intermediate_generated_files.directory, os.path.basename(probe))
-        extended_onnx_path = save_intermediate_onnx(
-            extended_model,
-            probe,
-            save_as_external_data=True,
-            intermediate_files=intermediate_generated_files,
-        )
-        session = create_inference_session(
-            extended_onnx_path, calibration_eps, input_shapes_profile, trt_rtx_backend
-        )
-    else:
-        session = create_inference_session(
-            extended_model.SerializeToString(),
-            calibration_eps,
-            input_shapes_profile,
-            trt_rtx_backend,
+        return run(
+            save_intermediate_onnx(
+                extended_model,
+                probe,
+                save_as_external_data=True,
+                intermediate_files=intermediate_generated_files,
+            )
         )
 
-    # Run extended model's inference.
-    extended_model_output_names = [output.name for output in session.get_outputs()]
-    outputs = session.run(extended_model_output_names, inputs)
-    output_map = dict(zip(extended_model_output_names, outputs))
-
-    return output_map
+    # A plain list cannot establish ownership after a different conversion
+    # publishes to the same name. Keep the model and its weights private for
+    # the lifetime of this inference session.
+    with tempfile.TemporaryDirectory(
+        prefix="modelopt_probe_", dir=os.path.dirname(onnx_path) or os.curdir
+    ) as directory:
+        path = os.path.join(directory, os.path.basename(probe))
+        return run(save_intermediate_onnx(extended_model, path, save_as_external_data=True))
 
 
 def find_nodes_from_matmul_to_exclude(

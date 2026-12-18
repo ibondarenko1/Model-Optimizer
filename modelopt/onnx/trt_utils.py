@@ -651,9 +651,10 @@ def _load_onnx_model(
         # An unused input may lose its initializer too. Without that value the
         # exported model would require a feed that was previously optional.
         exported_names = {tensor.name for tensor in onnx_model.graph.initializer}
-        onnx_model.graph.initializer.extend(
-            tensor for name, tensor in input_defaults.items() if name not in exported_names
-        )
+        for name, tensor in input_defaults.items():
+            if name not in exported_names:
+                # Avoid serializing a potentially multi-gigabyte default.
+                onnx_model.graph.initializer.add().CopyFrom(tensor)
         input_defaults.clear()
         exported_inputs = {graph_input.name: graph_input for graph_input in onnx_model.graph.input}
         ordered_inputs = []
