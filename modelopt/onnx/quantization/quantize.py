@@ -544,7 +544,10 @@ def _discard_intermediates(work: Path, generated: list[str]) -> None:
     """Remove only registered files, preserving independent logs and checkpoints."""
     for path in map(Path, generated):
         if path.parent == work:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove intermediate %s: %s", path, exc)
     generated.clear()
 
 

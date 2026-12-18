@@ -88,6 +88,44 @@ OPSET_SCENARIOS = [
 ]
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_quantize_keeps_another_output_when_cleanup_fails(tmp_path, monkeypatch, fail):
+    module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    model, _ = _make_guard_models()
+    model.ir_version = 10
+    model.opset_import[0].version = 17
+    source = tmp_path / "input.pb"
+    onnx.save(model, source)
+    other = tmp_path / "input_opset19.onnx"
+    output = tmp_path / "result.onnx"
+    remove = type(source).unlink
+    busy = []
+
+    def calibrate(**kwargs):
+        onnx.save(model, other)
+        busy.append(kwargs["onnx_path"])
+        if fail:
+            raise RuntimeError("calibration stopped")
+        return onnx.load(kwargs["onnx_path"])
+
+    def deny_one_removal(path, *args, **kwargs):
+        if str(path) in busy:
+            raise PermissionError("busy scratch file")
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "quantize_int8", calibrate)
+    monkeypatch.setattr(type(source), "unlink", deny_one_removal)
+    if fail:
+        with pytest.raises(RuntimeError, match="calibration stopped"):
+            module.quantize(str(source), calibration_eps=["cpu"], output_path=str(output))
+    else:
+        module.quantize(str(source), calibration_eps=["cpu"], output_path=str(output))
+        onnx.checker.check_model(str(output))
+    assert busy and os.path.dirname(busy[0]) != str(tmp_path)
+    assert other.read_bytes() == source.read_bytes()
+
+
 def test_quantize_rejects_trt_plugins_with_trt_rtx_abi():
     with pytest.raises(
         ValueError,
