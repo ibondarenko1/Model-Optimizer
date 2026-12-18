@@ -510,12 +510,10 @@ def _load_onnx_model(
     try:
         if suffix or needs_copy or has_custom_op:
             if intermediate_dir is None:
-                if os.access(source_dir, os.W_OK):
-                    intermediate_dir = source_dir
-                else:
-                    # The returned copy must outlive this call, in a private location.
-                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
-                    intermediate_dir = private_dir
+                # A standalone caller needs the returned model after this call.
+                # Isolate the whole set, including any late-created weight file.
+                private_dir = tempfile.mkdtemp(prefix="modelopt_model_", dir=inference_dir)
+                intermediate_dir = private_dir
             stem = os.path.splitext(os.path.basename(onnx_path))[0]
             loaded_path = save_intermediate_onnx(
                 onnx_model,
@@ -565,7 +563,8 @@ def load_onnx_model(
         Loaded ONNX model supported by ORT.
         Boolean indicating whether the model has custom ops or not.
         List of custom ops in the ONNX model.
-        Model path including inferred shapes. The caller owns any generated copies.
+        Model path including inferred shapes. If the path differs from the input,
+        the caller owns the generated directory and any weights in it.
         Boolean indicating whether we should use external data format for the intermediate and quantized models.
     """
     onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format, _ = (

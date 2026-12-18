@@ -258,9 +258,34 @@ def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
     source = _save_model_with_unnamed_output(tmp_path)
     original = source.read_bytes()
     _, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
-    assert Path(saved).parent == tmp_path
+    assert Path(saved).parent.parent == tmp_path
     assert source.read_bytes() == original
     onnx.checker.check_model(saved)
+
+
+def test_standalone_load_keeps_late_sibling_weights(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model_with_unnamed_output(tmp_path)
+    sibling = tmp_path / "model_inferred.onnx_data"
+    real_save = onnx_utils.save_onnx
+
+    def save(model, path, external):
+        sibling.write_bytes(b"other weights")
+        real_save(model, path, external)
+
+    monkeypatch.setattr(onnx_utils, "save_onnx", save)
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source), use_external_data_format=True)
+    assert sibling.read_bytes() == b"other weights"
+    onnx.checker.check_model(saved)
+
+
+def test_workspace_allows_output_outside_disposable_subtree(tmp_path):
+    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False) as work:
+        target = Path(work).parent / "other.onnx"
+        with quantize_module._quantization_workspace(str(target), False):
+            target.write_bytes(b"independent result")
+
+    assert target.read_bytes() == b"independent result"
 
 
 def test_quantize_read_only_default_output(tmp_path, read_only_models):
