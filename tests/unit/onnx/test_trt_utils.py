@@ -356,23 +356,34 @@ def test_quantize_without_cpu_ep_propagates_builder_failure(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("filename", ["identity.onnx", "identity.pb"])
 @pytest.mark.parametrize("override_shapes", [None, "x:4x3"])
-def test_load_onnx_model_with_unnamed_dimension(tmp_path, monkeypatch, override_shapes):
+def test_load_onnx_model_with_unnamed_dimension(tmp_path, monkeypatch, filename, override_shapes):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [None, 3])
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [None, 3])
     graph = helper.make_graph([helper.make_node("Identity", ["x"], ["y"])], "identity", [x], [y])
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
-    path = tmp_path / "identity.onnx"
+    path = tmp_path / filename
     onnx.save(model, path)
+    source = path.read_bytes()
 
-    loaded, _, _, _, _ = trt_utils.load_onnx_model(str(path), override_shapes=override_shapes)
+    intermediates = []
+    loaded, _, _, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), override_shapes=override_shapes, intermediate_generated_files=intermediates
+    )
+
+    assert path.read_bytes() == source
 
     batch, features = loaded.graph.input[0].type.tensor_type.shape.dim
     if override_shapes is None:
         assert batch.WhichOneof("value") is None
+        assert loaded_path == str(path)
+        assert not intermediates
     else:
         assert batch.dim_value == 4
+        assert loaded_path != str(path)
+        assert intermediates == [loaded_path]
     assert features.dim_value == 3
 
 
