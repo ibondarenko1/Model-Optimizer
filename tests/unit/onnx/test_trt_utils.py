@@ -245,15 +245,22 @@ def test_quantize_cleans_loader_copy_when_preprocessing_fails(tmp_path, monkeypa
     assert not list(tmp_path.glob("modelopt_quantize_*"))
 
 
-def test_loader_preserves_input_order_with_initializer_input_override(tmp_path, monkeypatch):
-    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+@pytest.mark.parametrize("custom_op", [False, True])
+def test_loader_preserves_input_order_with_initializer_input_override(
+    tmp_path, monkeypatch, custom_op
+):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", custom_op)
+    if custom_op:
+        monkeypatch.setattr(trt_utils.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(trt_utils, "get_custom_layers", lambda *a, **kw: (["plugin"], {}))
+        monkeypatch.setattr(trt_utils, "infer_types_shapes_tensorrt", lambda model, *_: model)
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4])
     w = helper.make_tensor_value_info("w", TensorProto.FLOAT, [4, 4])
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4])
     graph = helper.make_graph(
         [
             helper.make_node("Add", ["x", "w"], ["h"]),
-            helper.make_node("Identity", ["h"], ["y"]),
+            helper.make_node("Identity", ["h"], ["y"], name="plugin"),
         ],
         "add_identity",
         [x, w],
@@ -278,6 +285,11 @@ def test_loader_preserves_input_order_with_initializer_input_override(tmp_path, 
     assert [dim.dim_value for dim in w_shape] == [4, 4]
     assert source.read_bytes() == source_snapshot
     onnx.checker.check_model(loaded_path)
+    if custom_op:
+        saved = onnx.load(loaded_path)
+        assert saved.graph.node[-1].domain == "trt.plugins"
+        assert [value.name for value in saved.graph.input] == ["x", "w"]
+        return
     session = ort.InferenceSession(loaded_path, providers=["CPUExecutionProvider"])
     values = np.ones((4, 4), dtype=np.float32)
     np.testing.assert_allclose(
