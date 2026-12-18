@@ -148,12 +148,14 @@ def _requires_file_backed_parse(model: onnx.ModelProto) -> bool:
         return True
 
 
-def _model_scratch(prefix: str, parent: str | None) -> tempfile.TemporaryDirectory:
+def _model_scratch(
+    prefix: str, parent: str | None, *, allow_system_temp_fallback: bool = True
+) -> tempfile.TemporaryDirectory:
     """Retry directory allocation on the system volume if the preferred one is full."""
     try:
         return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
     except OSError:
-        if parent is None:
+        if parent is None or not allow_system_temp_fallback:
             raise
         return tempfile.TemporaryDirectory(prefix=prefix)
 
@@ -241,7 +243,11 @@ def get_custom_layers(
             return model_path
 
         while True:
-            with _model_scratch("modelopt_trt_", temporary_dir) as tmpdir:
+            with _model_scratch(
+                "modelopt_trt_",
+                temporary_dir,
+                allow_system_temp_fallback=allow_system_temp_fallback,
+            ) as tmpdir:
                 try:
                     model_path = _write_file_backed_model(tmpdir)
                 except OSError as exc:
@@ -249,7 +255,8 @@ def get_custom_layers(
                         not allow_system_temp_fallback
                         or exc.errno not in _STORAGE_FULL
                         or temporary_dir is None
-                        or os.path.dirname(tmpdir) == tempfile.gettempdir()
+                        or os.path.realpath(os.path.dirname(tmpdir))
+                        == os.path.realpath(tempfile.gettempdir())
                     ):
                         raise
                     temporary_dir = None
@@ -453,9 +460,15 @@ def _load_onnx_model(
         inference_dir = source_dir
 
     source_function_signatures: set[tuple[str, str, str]] | None = None
+    source_opset_imports: set[tuple[str, int]] | None = None
+    source_ir_version: int | None = None
     onnx_model: onnx.ModelProto
     while True:
-        with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
+        with _model_scratch(
+            "modelopt_infer_",
+            inference_dir,
+            allow_system_temp_fallback=intermediate_dir is None,
+        ) as tmp_dir:
             parent = os.path.dirname(tmp_dir)
             inferred_path = os.path.join(tmp_dir, "inferred.onnx")
             try:
@@ -475,11 +488,28 @@ def _load_onnx_model(
                     raise
                 inference_dir = None
                 continue
+            # ORT can write sibling files next to the model it receives. Compare
+            # before parsing the generated payload so the source is not retained
+            # alongside a large inferred model in memory.
+            inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
+            if inferred_changed and source_function_signatures is None:
+                source_model = onnx.load(onnx_path, load_external_data=False)
+                source_function_signatures = {
+                    (function.domain, function.name, function.overload)
+                    for function in source_model.functions
+                }
+                source_opset_imports = {
+                    (opset.domain, opset.version) for opset in source_model.opset_import
+                }
+                source_ir_version = source_model.ir_version
+                del source_model
+            candidate_model: onnx.ModelProto | None = None
             try:
-                onnx_model = onnx.load(inferred_path, load_external_data=False)
-                if not onnx_model.HasField("graph"):
+                candidate_model = onnx.load(inferred_path, load_external_data=False)
+                if not candidate_model.HasField("graph"):
                     raise DecodeError("Shape inference wrote an incomplete model")
             except DecodeError:
+                candidate_model = None
                 # Some native writers return normally after a short write.
                 # Only retry the generated file, never a source parsing error.
                 if intermediate_dir is not None:
@@ -490,27 +520,36 @@ def _load_onnx_model(
                     raise
                 inference_dir = None
                 continue
-            # ORT can write sibling files next to the model it receives.
-            inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
             if inferred_changed:
+                assert candidate_model is not None
                 if source_function_signatures is None:
-                    source_model = onnx.load(onnx_path, load_external_data=False)
-                    source_function_signatures = {
-                        (function.domain, function.name, function.overload)
-                        for function in source_model.functions
-                    }
-                    del source_model
+                    raise RuntimeError("Source model signatures were not captured")
                 inferred_function_signatures = {
                     (function.domain, function.name, function.overload)
-                    for function in onnx_model.functions
+                    for function in candidate_model.functions
                 }
-                if not source_function_signatures.issubset(inferred_function_signatures):
+                inferred_opset_imports = {
+                    (opset.domain, opset.version) for opset in candidate_model.opset_import
+                }
+                missing_functions = not source_function_signatures.issubset(
+                    inferred_function_signatures
+                )
+                missing_opsets = (
+                    source_ir_version is not None
+                    and source_ir_version >= 3
+                    and source_opset_imports is not None
+                    and not source_opset_imports.issubset(inferred_opset_imports)
+                )
+                if missing_functions or missing_opsets:
+                    candidate_model = None
                     if intermediate_dir is not None:
                         raise OSError(errno.ENOSPC, "Shape inference wrote an incomplete model")
                     if inference_dir != parent:
                         raise DecodeError("Shape inference wrote an incomplete model")
                     inference_dir = None
                     continue
+            assert candidate_model is not None
+            onnx_model = candidate_model
             inference_dir = parent
             needs_copy = intermediate_dir is not None or inferred_changed
             break
@@ -588,10 +627,33 @@ def _load_onnx_model(
             # Infer types and shapes in the graph for ORT compatibility
             onnx_model = infer_types_shapes_tensorrt(onnx_model, trt_plugins or [], all_tensor_info)
 
+    # GraphSurgeon treats an initializer-backed input as a constant and drops its
+    # ValueInfo. Restore those inputs after export so callers can still override
+    # the initializer at runtime, preserving the original input order.
+    initializer_names = {initializer.name for initializer in onnx_model.graph.initializer}
+    original_input_order = [graph_input.name for graph_input in onnx_model.graph.input]
+    runtime_input_info = {
+        graph_input.name: copy.deepcopy(graph_input)
+        for graph_input in onnx_model.graph.input
+        if graph_input.name in initializer_names
+    }
+
     # Ensure nodes are topologically sorted
     graph = gs.import_onnx(onnx_model)
     graph.toposort()
     onnx_model = export_onnx(graph)
+    if runtime_input_info:
+        exported_inputs = {graph_input.name: graph_input for graph_input in onnx_model.graph.input}
+        ordered_inputs = []
+        for name in original_input_order:
+            graph_input = exported_inputs.pop(name, None)
+            if graph_input is None:
+                graph_input = runtime_input_info.get(name)
+            if graph_input is not None:
+                ordered_inputs.append(graph_input)
+        ordered_inputs.extend(exported_inputs.values())
+        del onnx_model.graph.input[:]
+        onnx_model.graph.input.extend(ordered_inputs)
 
     # Save only after TensorRT has supplied any missing type and shape metadata.
     suffix = "_static" if shapes_overridden else ""
@@ -630,7 +692,8 @@ def _load_onnx_model(
                     if (
                         private_dir is None
                         or exc.errno not in _STORAGE_FULL
-                        or os.path.dirname(private_dir) == tempfile.gettempdir()
+                        or os.path.realpath(os.path.dirname(private_dir))
+                        == os.path.realpath(tempfile.gettempdir())
                     ):
                         raise
                     with contextlib.suppress(OSError):

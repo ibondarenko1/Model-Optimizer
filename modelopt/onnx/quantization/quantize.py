@@ -526,15 +526,16 @@ def _report_path(message: str) -> None:
 
 
 def _retain_intermediates(files: list[Path], destination: Path) -> bool:
-    """Link self-contained models individually. Keep models with external weights together."""
-    if any(p.suffix != ".onnx" or os.path.lexists(destination / p.name) for p in files):
+    """Publish a single self-contained model or retain the whole set privately."""
+    if not files:
+        return True
+    # A second link can fail after the first has exposed a shared inode.
+    # Do not publish any part of a multi-file set under a second name.
+    if len(files) != 1 or files[0].suffix != ".onnx":
         return False
     try:
-        for src in files:
-            os.link(src, destination / src.name)
+        os.link(files[0], destination / files[0].name)
     except OSError:
-        # A completed link is a usable model. Never unlink a shared name
-        # during rollback: another writer may already have replaced it.
         return False
     return True
 
@@ -730,7 +731,7 @@ def quantize(
         use_external_data_format:
             If True, separate data path will be used to store the weights of the quantized model.
         keep_intermediate_files:
-            If True, retain intermediate files after conversion. Models with external weights stay together
+            If True, retain intermediate files after conversion. Multi-file sets stay together
             in a private directory. A warning identifies this directory for sets, name
             collisions, and filesystems without hard links. Retaining INT8 or FP8 files
             needs space for both the staged model and the ORT copy beside the output.

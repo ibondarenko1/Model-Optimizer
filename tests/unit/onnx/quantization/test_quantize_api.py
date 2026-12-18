@@ -615,6 +615,11 @@ def test_quantize_keeps_conventional_inferred_copy(tmp_path):
     output = tmp_path / "normal.quantized.onnx"
     _write_matmul_model(source, [2, 8])
 
+    # A named node avoids a second intermediate. Multi-file sets stay private.
+    model = onnx.load(source)
+    model.graph.node[0].name = "product"
+    onnx.save(model, source)
+
     moq.quantize(
         str(source),
         calibration_eps=["cpu"],
