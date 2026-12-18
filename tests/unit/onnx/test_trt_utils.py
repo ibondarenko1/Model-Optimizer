@@ -252,14 +252,27 @@ def test_load_onnx_model_preserves_inferred_shapes_without_sibling_write(
         np.testing.assert_allclose(session.run(None, {"x": values})[0], expected)
 
 
+def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "missing"))
+    source = _save_model_with_unnamed_output(tmp_path)
+    original = source.read_bytes()
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
+    assert Path(saved).parent == tmp_path
+    assert source.read_bytes() == original
+    onnx.checker.check_model(saved)
+
+
 def test_quantize_read_only_default_output(tmp_path, read_only_models):
     source = _save_model(read_only_models, opset=19)
     original = source.read_bytes()
-    quantize(str(source), calibration_eps=["cpu"], override_shapes="x:2x4")
+    with pytest.warns(RuntimeWarning, match="model.quant.onnx") as notices:
+        quantize(str(source), calibration_eps=["cpu"], override_shapes="x:2x4", log_level="ERROR")
 
     assert list(read_only_models.iterdir()) == [source]
     assert source.read_bytes() == original
     (output,) = tmp_path.glob("*/model.quant.onnx")
+    assert str(output) in str(notices[0].message)
     onnx.checker.check_model(str(output))
 
 
@@ -361,6 +374,32 @@ def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, mo
 
     assert (tmp_path / "stage.onnx").read_bytes() == b"other model"
     assert not (tmp_path / "stage.onnx_data").exists()
+    assert (work / "stage.onnx").read_bytes() == b"model"
+    assert (work / "stage.onnx_data").read_bytes() == b"weights"
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["calibration", "retention"])
+def test_failed_quantization_keeps_private_intermediates(tmp_path, monkeypatch, interrupted):
+    link = os.link
+
+    def publish(src, dst):
+        if src.name == "stage.onnx":
+            raise KeyboardInterrupt
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", publish)
+    with (
+        pytest.raises(KeyboardInterrupt if interrupted else RuntimeError),
+        quantize_module._quantization_workspace(str(tmp_path / "result.onnx"), True) as path,
+    ):
+        work = Path(path)
+        (work / "stage.onnx").write_bytes(b"model")
+        (work / "stage.onnx_data").write_bytes(b"weights")
+        if not interrupted:
+            raise RuntimeError("calibration failed")
+
+    assert not (tmp_path / "stage.onnx_data").exists()
+    assert not (tmp_path / "stage.onnx").exists()
     assert (work / "stage.onnx").read_bytes() == b"model"
     assert (work / "stage.onnx_data").read_bytes() == b"weights"
 
