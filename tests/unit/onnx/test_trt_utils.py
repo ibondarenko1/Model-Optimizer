@@ -310,9 +310,9 @@ def test_standalone_load_keeps_late_sibling_weights(tmp_path, monkeypatch):
 
 
 def test_workspace_allows_output_outside_disposable_subtree(tmp_path):
-    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False) as work:
+    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False, []) as work:
         target = Path(work).parent / "other.onnx"
-        with quantize_module._quantization_workspace(str(target), False):
+        with quantize_module._quantization_workspace(str(target), False, []):
             target.write_bytes(b"independent result")
 
     assert target.read_bytes() == b"independent result"
@@ -325,7 +325,7 @@ def test_autotune_cannot_save_checkpoints_in_another_workspace(tmp_path, monkeyp
     source = _save_model(tmp_path, opset=19)
     preprocess = Mock(side_effect=AssertionError("invalid checkpoint reached preprocessing"))
     monkeypatch.setattr(quantize_module, "_preprocess_onnx", preprocess)
-    with quantize_module._quantization_workspace(str(tmp_path / "other.onnx"), False) as work:
+    with quantize_module._quantization_workspace(str(tmp_path / "other.onnx"), False, []) as work:
         path = Path(work) if option == "autotune_output_dir" else Path(work) / "run" / "state.yaml"
         with pytest.raises(ValueError, match="workspace"):
             quantize(str(source), autotune=True, **{option: str(path)})
@@ -373,6 +373,61 @@ def test_quantize_retries_full_staging_volume(tmp_path, monkeypatch):
     assert len(attempts) == 2
     assert not any(path.exists() for path in attempts)
     assert source.read_bytes() == original
+    onnx.checker.check_model(str(output))
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_quantize_preserves_unregistered_files(tmp_path, monkeypatch, keep):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    written = []
+
+    def write_checkpoint(model_path, *_):
+        folder = Path(model_path).parent
+        assert folder != tmp_path
+        for path in (folder / "run.log", folder / "state" / "autotuner_state.yaml"):
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"other run")
+            written.append(path)
+
+    monkeypatch.setattr(quantize_module, "validate_op_types_spelling", write_checkpoint)
+    quantize(str(source), calibration_eps=["cpu"], keep_intermediate_files=keep)
+    assert len(written) == 2
+    assert all(path.read_bytes() == b"other run" for path in written)
+    assert not (tmp_path / "run.log").exists()
+    assert not list(written[0].parent.glob("*.onnx"))
+
+
+@pytest.mark.parametrize("mode", ["int8", "fp8"])
+def test_failed_calibration_removes_partial_outputs(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    module = importlib.import_module(f"modelopt.onnx.quantization.{mode}")
+
+    def fail_save(_source, target, *args, **kwargs):
+        Path(target).write_bytes(b"partial model")
+        Path(target + ".data").write_bytes(b"partial weights")
+        raise OSError(errno.ENOSPC, "calibration volume full")
+
+    monkeypatch.setattr(module, "quantize_static", fail_save)
+    with pytest.raises(OSError, match="calibration volume full"):
+        quantize(
+            str(source),
+            mode,
+            calibration_eps=["cpu"],
+            use_external_data_format=True,
+            nodes_to_quantize=["operation"],
+            enable_gemv_detection_for_trt=False,
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_read_only_output_with_strict_warnings(tmp_path, read_only_models):
+    source = _save_model(read_only_models, opset=19)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        quantize(str(source), calibration_eps=["cpu"])
+    (output,) = tmp_path.glob("*/model.quant.onnx")
     onnx.checker.check_model(str(output))
 
 
@@ -424,7 +479,12 @@ def test_quantize_refuses_to_publish_inside_another_run(tmp_path, monkeypatch, n
 
     assert source.read_bytes() == original
     assert len(intermediates) == 1
-    assert not intermediates[0].parent.exists()
+    assert not intermediates[0].exists()
+    if nested:
+        # The caller created this directory, not the conversion.
+        assert list(intermediates[0].parent.iterdir()) == []
+    else:
+        assert not intermediates[0].parent.exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX symlink traversal")
@@ -480,7 +540,7 @@ def test_unchanged_model_uses_file_backed_trt_inspection_in_workspace(tmp_path, 
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", True)
     monkeypatch.setattr(trt_utils.platform, "system", lambda: "Linux")
     monkeypatch.setattr(trt_utils, "get_custom_layers", inspect)
-    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False) as work:
+    with quantize_module._quantization_workspace(str(tmp_path / "out.onnx"), False, []) as work:
         assert Path(work).is_relative_to(tmp_path)
         _, _, _, loaded_path, _, _ = trt_utils._load_onnx_model(str(source), intermediate_dir=work)
         inspect.assert_called_once_with(str(source), None)
@@ -497,10 +557,14 @@ def test_retain_intermediates_keeps_complete_set_after_link_failure(tmp_path, mo
         link(src, dst)
 
     monkeypatch.setattr(os, "link", publish)
-    with quantize_module._quantization_workspace(str(tmp_path / "result.onnx"), True) as path:
+    generated = []
+    with quantize_module._quantization_workspace(
+        str(tmp_path / "result.onnx"), True, generated
+    ) as path:
         work = Path(path)
         (work / "stage.onnx").write_bytes(b"model")
         (work / "stage.onnx_data").write_bytes(b"weights")
+        generated.extend([str(work / "stage.onnx"), str(work / "stage.onnx_data")])
 
     assert str(work) in str(recwarn.pop(RuntimeWarning).message)
     assert (tmp_path / "stage.onnx").read_bytes() == b"other model"
@@ -519,13 +583,17 @@ def test_failed_quantization_keeps_private_intermediates(tmp_path, monkeypatch, 
         link(src, dst)
 
     monkeypatch.setattr(os, "link", publish)
+    generated = []
     with (
         pytest.raises(KeyboardInterrupt if interrupted else RuntimeError),
-        quantize_module._quantization_workspace(str(tmp_path / "result.onnx"), True) as path,
+        quantize_module._quantization_workspace(
+            str(tmp_path / "result.onnx"), True, generated
+        ) as path,
     ):
         work = Path(path)
         (work / "stage.onnx").write_bytes(b"model")
         (work / "stage.onnx_data").write_bytes(b"weights")
+        generated.extend([str(work / "stage.onnx"), str(work / "stage.onnx_data")])
         if not interrupted:
             raise RuntimeError("calibration failed")
 

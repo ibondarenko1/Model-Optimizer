@@ -32,7 +32,7 @@ from modelopt.onnx.quantization.graph_indexing import (
     match_fp8_mha_pattern,
 )
 from modelopt.onnx.quantization.ort_utils import create_inference_session
-from modelopt.onnx.utils import infer_shapes, parse_shapes_spec, save_onnx
+from modelopt.onnx.utils import infer_shapes, parse_shapes_spec, save_intermediate_onnx
 
 __all__ = [
     "find_nodes_from_convs_to_exclude",
@@ -110,9 +110,12 @@ def get_extended_model_outputs(
 
     # Initialize ORT session.
     if use_external_data_format:
-        extended_onnx_path = onnx_path.replace(".onnx", "_extended.onnx")
-        save_onnx(extended_model, extended_onnx_path, save_as_external_data=True)
-        intermediate_generated_files.append(extended_onnx_path)
+        extended_onnx_path = save_intermediate_onnx(
+            extended_model,
+            onnx_path.replace(".onnx", "_extended.onnx"),
+            save_as_external_data=True,
+            intermediate_files=intermediate_generated_files,
+        )
         session = create_inference_session(
             extended_onnx_path, calibration_eps, input_shapes_profile, trt_rtx_backend
         )
