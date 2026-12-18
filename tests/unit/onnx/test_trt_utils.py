@@ -25,15 +25,13 @@ import onnx
 import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnxruntime.quantization.onnx_model import ONNXModel
 
 from modelopt.onnx import trt_utils
 from modelopt.onnx import utils as onnx_utils
 from modelopt.onnx.quantization import ort_utils, quantize
 
 quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
-quantizers = {
-    mode: importlib.import_module(f"modelopt.onnx.quantization.{mode}") for mode in ("int8", "fp8")
-}
 
 
 @pytest.fixture
@@ -529,27 +527,50 @@ def test_quantize_preserves_unregistered_files(tmp_path, monkeypatch, keep):
 
 
 @pytest.mark.parametrize("mode", ["int8", "fp8"])
-def test_failed_calibration_removes_partial_outputs(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("external", [False, True])
+def test_quantize_without_room_for_a_second_ort_copy(tmp_path, monkeypatch, mode, external):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19, external=external)
+    original = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    output = tmp_path / "result.onnx"
+
+    def full_volume(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "no room for ORT intermediate")
+
+    monkeypatch.setattr(ONNXModel, "save_model_to_file", full_volume)
+    quantize(
+        str(source),
+        mode,
+        output_path=str(output),
+        calibration_eps=["cpu"],
+        calibration_method="minmax",
+        high_precision_dtype="fp32",
+        use_external_data_format=external,
+        nodes_to_quantize=["operation"],
+        enable_gemv_detection_for_trt=False,
+    )
+    onnx.checker.check_model(str(output))
+    assert any(node.op_type == "DequantizeLinear" for node in onnx.load(output).graph.node)
+    assert all(path.read_bytes() == data for path, data in original.items())
+
+
+@pytest.mark.parametrize("mode", ["int8", "fp8"])
+def test_quantize_keeps_requested_ort_output(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     source = _save_model(tmp_path, opset=19)
-    module = quantizers[mode]
-
-    def fail_save(_source, target, *args, **kwargs):
-        Path(target).write_bytes(b"partial model")
-        Path(target + ".data").write_bytes(b"partial weights")
-        raise OSError(errno.ENOSPC, "calibration volume full")
-
-    monkeypatch.setattr(module, "quantize_static", fail_save)
-    with pytest.raises(OSError, match="calibration volume full"):
-        quantize(
-            str(source),
-            mode,
-            calibration_eps=["cpu"],
-            use_external_data_format=True,
-            nodes_to_quantize=["operation"],
-            enable_gemv_detection_for_trt=False,
-        )
-    assert list(tmp_path.iterdir()) == [source]
+    quantize(
+        str(source),
+        mode,
+        calibration_eps=["cpu"],
+        calibration_method="minmax",
+        high_precision_dtype="fp32",
+        keep_intermediate_files=True,
+        nodes_to_quantize=["operation"],
+        enable_gemv_detection_for_trt=False,
+    )
+    (retained,) = tmp_path.glob("tmp*.onnx")
+    onnx.checker.check_model(str(retained))
+    assert any(node.op_type == "DequantizeLinear" for node in onnx.load(retained).graph.node)
 
 
 def test_simplified_save_retries_on_full_volume(tmp_path, monkeypatch):

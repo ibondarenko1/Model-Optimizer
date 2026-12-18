@@ -734,9 +734,7 @@ def quantize(
             in a private directory. A warning identifies this directory for sets, name
             collisions, and filesystems without hard links. Retaining INT8 or FP8 files
             needs space for both the staged model and the ORT copy beside the output.
-            Without retention, the process temporary directory normally holds both
-            copies. Allow room for both, since only preprocessing can be retried
-            on another volume without replaying calibration.
+            Without retention, INT8 and FP8 postprocessing use the in-memory ORT result.
         output_path:
             Output filename to save the quantized ONNX model.
             If None, save beside the input with a .quant suffix. For a read-only input
@@ -1101,6 +1099,7 @@ def quantize(
 
             kwargs["target_dla"] = target_dla
             kwargs["intermediate_dir"] = work_dir
+            kwargs["keep_intermediate_files"] = keep_intermediate_files
             quantize_func = quantize_int8 if quantize_mode == "int8" else quantize_fp8
             onnx_model = _run_with_autotune_cleanup(
                 autotune_context,

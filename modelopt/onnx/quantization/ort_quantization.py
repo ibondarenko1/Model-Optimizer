@@ -44,6 +44,7 @@
 
 __all__ = []
 
+import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -264,7 +265,7 @@ def _create_calibrator_with_extra_options(
 
 def _quantize_static(
     model_input: str | Path | onnx.ModelProto,
-    model_output: str | Path,
+    model_output: str | Path | None,
     calibration_data_reader: CalibrationDataReader,
     quant_format=QuantFormat.QDQ,
     op_types_to_quantize=None,
@@ -280,6 +281,7 @@ def _quantize_static(
 ):
     """Modification: enables TRT custom ops in the calibrator via 'TrtExtraPluginLibraryPaths' in extra_options.
 
+    With no output path, return the calibrated model for in-memory postprocessing.
     See ort.quantization.quantize.quantize_static for full function description. Additional info:
 
     extra_options:
@@ -411,4 +413,42 @@ def _quantize_static(
         )
 
     quantizer.quantize_model()
+    if model_output is None:
+        # ORT normally sorts during serialization. Postprocessing needs the
+        # same order without writing and reloading a second model-sized file.
+        quantizer.model.topological_sort()
+        return quantizer.model.model
     quantizer.model.save_model_to_file(model_output, use_external_data_format)
+    return None
+
+
+def _quantize_intermediate(
+    model_input: str,
+    calibration_data_reader: CalibrationDataReader,
+    *,
+    intermediate_dir: str | None,
+    intermediate_generated_files: list[str],
+    keep_intermediate_files: bool,
+    use_external_data_format: bool,
+    **options,
+) -> onnx.ModelProto:
+    path = None
+    if keep_intermediate_files:
+        fd, path = tempfile.mkstemp(suffix=".onnx", dir=intermediate_dir)
+        os.close(fd)
+        intermediate_generated_files.append(path)
+    try:
+        result = _quantize_static(
+            model_input,
+            path,
+            calibration_data_reader,
+            use_external_data_format=use_external_data_format,
+            **options,
+        )
+    finally:
+        if path is not None and use_external_data_format and os.path.isfile(path + ".data"):
+            intermediate_generated_files.append(path + ".data")
+    if path is not None:
+        return onnx.load(path)
+    assert result is not None
+    return result

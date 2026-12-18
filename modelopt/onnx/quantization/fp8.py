@@ -15,8 +15,6 @@
 
 """Performs FP8 GEMM only quantization of an ONNX model, and returns the ONNX ModelProto."""
 
-import os
-import tempfile
 import time
 from collections.abc import Sequence
 
@@ -39,7 +37,7 @@ from modelopt.onnx.quantization.graph_selection import (
     find_nodes_to_exclude,
 )
 from modelopt.onnx.quantization.int8 import _find_nodes_to_quantize
-from modelopt.onnx.quantization.ort_quantization import _quantize_static as quantize_static
+from modelopt.onnx.quantization.ort_quantization import _quantize_intermediate
 from modelopt.onnx.quantization.ort_utils import configure_ort
 from modelopt.onnx.quantization.precision_utils import (
     _convert_to_runtime_precision,
@@ -275,39 +273,25 @@ def quantize(
         trt_guided_options["QDQDisableWeightAdjustForInt32Bias"] = True
         logger.debug("Disabled weight adjustment for INT32 bias in QDQ quantization")
 
-        # Create a temp file for intermediate model
-        tmp_onnx_file, tmp_onnx_path = tempfile.mkstemp(suffix=".onnx", dir=intermediate_dir)
-        os.close(tmp_onnx_file)
-        logger.debug(f"Created temporary file for intermediate model: {tmp_onnx_path}")
-
-        # Quantize in INT8 mode using ORT's Entropy or MinMax calibration method, with
-        # ActivationSymmetric as True. For MinMax, that's equivalent to max calibration.
         logger.info(f"Starting INT8 quantization with '{calibration_method}' calibration")
-        intermediate_generated_files.append(tmp_onnx_path)
-        try:
-            quantize_static(
-                onnx_path,
-                tmp_onnx_path,
-                calibration_data_reader,
-                op_types_to_quantize=op_types_to_quantize,
-                nodes_to_quantize=nodes_to_quantize,
-                per_channel=True,
-                extra_options=trt_guided_options,
-                use_external_data_format=use_external_data_format,
-                calibrate_method=(
-                    CalibrationMethod.Entropy
-                    if calibration_method == "entropy"
-                    # With ActivationSymmetric as True, MinMax calibration is equivalent to max calibration
-                    else CalibrationMethod.MinMax
-                ),
-            )
-        finally:
-            if use_external_data_format and os.path.isfile(tmp_onnx_path + ".data"):
-                intermediate_generated_files.append(tmp_onnx_path + ".data")
-
-        # Post-processing of the onnx model after ORT quantization
+        onnx_model = _quantize_intermediate(
+            onnx_path,
+            calibration_data_reader,
+            intermediate_dir=intermediate_dir,
+            intermediate_generated_files=intermediate_generated_files,
+            keep_intermediate_files=kwargs.get("keep_intermediate_files", True),
+            op_types_to_quantize=op_types_to_quantize,
+            nodes_to_quantize=nodes_to_quantize,
+            per_channel=True,
+            extra_options=trt_guided_options,
+            use_external_data_format=use_external_data_format,
+            calibrate_method=(
+                CalibrationMethod.Entropy
+                if calibration_method == "entropy"
+                else CalibrationMethod.MinMax
+            ),
+        )
         logger.info("Starting post-processing of quantized model")
-        onnx_model = onnx.load(tmp_onnx_path)
         graph = gs.import_onnx(onnx_model)
         remove_partial_input_qdq(graph, no_quantize_inputs)
         remove_scalar_input_qdq(graph)
