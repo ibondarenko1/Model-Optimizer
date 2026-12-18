@@ -47,6 +47,7 @@ except ImportError:
     TRT_PYTHON_AVAILABLE = False
 
 MAX_IR_VERSION = 10
+_STORAGE_FULL = (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
 
 
 _CPU_FALLBACK_ALLOWED_DOMAINS = frozenset({"", "ai.onnx", "ai.onnx.ml", "com.microsoft"})
@@ -163,6 +164,7 @@ def get_custom_layers(
     strongly_typed: bool = False,
     *,
     temporary_dir: str | None = None,
+    allow_system_temp_fallback: bool = True,
 ) -> tuple[list[str], dict]:
     """Gets custom layers in ONNX model.
 
@@ -171,6 +173,8 @@ def get_custom_layers(
         trt_plugins: list with paths to custom TensorRT plugins.
         strongly_typed: Boolean indicating whether to run TensorRT inference in stronglyTyped mode or not.
         temporary_dir: Preferred parent for file-backed inspection of a large in-memory model.
+        allow_system_temp_fallback: Retry file-backed inspection in the system temporary directory
+            when the preferred directory runs out of space.
 
     Returns:
         List of custom layers.
@@ -221,7 +225,8 @@ def get_custom_layers(
     if isinstance(onnx_path, str):
         parse_ok = parser.parse_from_file(onnx_path)
     elif _requires_file_backed_parse(onnx_path):
-        with _model_scratch("modelopt_trt_", temporary_dir) as tmpdir:
+
+        def _write_file_backed_model(tmpdir: str) -> str:
             model_path = os.path.join(tmpdir, "model.onnx")
             # Deep-copy so externalization doesn't strip weights from the caller's model.
             model_copy = copy.deepcopy(onnx_path)
@@ -233,7 +238,25 @@ def get_custom_layers(
                 location=f"{os.path.basename(tmpdir)}.data",
                 size_threshold=0,
             )
-            parse_ok = parser.parse_from_file(model_path)
+            return model_path
+
+        while True:
+            with _model_scratch("modelopt_trt_", temporary_dir) as tmpdir:
+                try:
+                    model_path = _write_file_backed_model(tmpdir)
+                except OSError as exc:
+                    if (
+                        not allow_system_temp_fallback
+                        or exc.errno not in _STORAGE_FULL
+                        or temporary_dir is None
+                        or os.path.dirname(tmpdir) == tempfile.gettempdir()
+                    ):
+                        raise
+                    temporary_dir = None
+                    continue
+                # A parser error is not a failed write. Never replay the parse.
+                parse_ok = parser.parse_from_file(model_path)
+                break
     else:
         parse_ok = parser.parse(onnx_path.SerializeToString())
     if not parse_ok:
@@ -429,6 +452,7 @@ def _load_onnx_model(
     if inference_dir is None and os.access(source_dir, os.W_OK):
         inference_dir = source_dir
 
+    source_function_signatures: set[tuple[str, str, str]] | None = None
     onnx_model: onnx.ModelProto
     while True:
         with _model_scratch("modelopt_infer_", inference_dir) as tmp_dir:
@@ -446,7 +470,7 @@ def _load_onnx_model(
                 if (
                     intermediate_dir is not None
                     or inference_dir != parent
-                    or exc.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+                    or exc.errno not in _STORAGE_FULL
                 ):
                     raise
                 inference_dir = None
@@ -458,13 +482,36 @@ def _load_onnx_model(
             except DecodeError:
                 # Some native writers return normally after a short write.
                 # Only retry the generated file, never a source parsing error.
+                if intermediate_dir is not None:
+                    raise OSError(
+                        errno.ENOSPC, "Shape inference wrote an incomplete model"
+                    ) from None
                 if inference_dir != parent:
                     raise
                 inference_dir = None
                 continue
-            inference_dir = parent
             # ORT can write sibling files next to the model it receives.
             inferred_changed = not filecmp.cmp(onnx_path, inferred_path, shallow=False)
+            if inferred_changed:
+                if source_function_signatures is None:
+                    source_model = onnx.load(onnx_path, load_external_data=False)
+                    source_function_signatures = {
+                        (function.domain, function.name, function.overload)
+                        for function in source_model.functions
+                    }
+                    del source_model
+                inferred_function_signatures = {
+                    (function.domain, function.name, function.overload)
+                    for function in onnx_model.functions
+                }
+                if not source_function_signatures.issubset(inferred_function_signatures):
+                    if intermediate_dir is not None:
+                        raise OSError(errno.ENOSPC, "Shape inference wrote an incomplete model")
+                    if inference_dir != parent:
+                        raise DecodeError("Shape inference wrote an incomplete model")
+                    inference_dir = None
+                    continue
+            inference_dir = parent
             needs_copy = intermediate_dir is not None or inferred_changed
             break
     onnx.external_data_helper.load_external_data_for_model(onnx_model, source_dir)
@@ -516,7 +563,10 @@ def _load_onnx_model(
         try:
             if shapes_overridden or inferred_changed:
                 custom_layers, all_tensor_info = get_custom_layers(
-                    onnx_model, trt_plugins, temporary_dir=inference_dir
+                    onnx_model,
+                    trt_plugins,
+                    temporary_dir=inference_dir,
+                    allow_system_temp_fallback=intermediate_dir is None,
                 )
             else:
                 custom_layers, all_tensor_info = get_custom_layers(onnx_path, trt_plugins)
@@ -568,12 +618,28 @@ def _load_onnx_model(
                     private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
                 intermediate_dir = private_dir
             stem = os.path.splitext(os.path.basename(onnx_path))[0]
-            loaded_path = save_intermediate_onnx(
-                onnx_model,
-                os.path.join(intermediate_dir, f"{stem}{suffix or '_inferred'}.onnx"),
-                use_external_data_format,
-                generated,
-            )
+            while True:
+                try:
+                    loaded_path = save_intermediate_onnx(
+                        onnx_model,
+                        os.path.join(intermediate_dir, f"{stem}{suffix or '_inferred'}.onnx"),
+                        use_external_data_format,
+                        generated,
+                    )
+                    break
+                except OSError as exc:
+                    # Only the standalone loader owns this directory. Quantize
+                    # retries its entire preprocessing step on alternate storage.
+                    if (
+                        private_dir is None
+                        or exc.errno not in _STORAGE_FULL
+                        or os.path.dirname(private_dir) == tempfile.gettempdir()
+                    ):
+                        raise
+                    with contextlib.suppress(OSError):
+                        os.rmdir(private_dir)
+                    private_dir = tempfile.mkdtemp(prefix="modelopt_model_")
+                    intermediate_dir = private_dir
         onnx.checker.check_model(loaded_path if use_external_data_format else onnx_model)
     except BaseException:
         for path in generated:

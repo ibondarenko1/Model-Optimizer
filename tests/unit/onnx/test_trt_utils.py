@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import errno
+import importlib
 import os
 from pathlib import Path
 from unittest.mock import Mock
@@ -84,12 +85,14 @@ def _save_model(
     return path
 
 
-def _save_model_with_unnamed_output(tmp_path, name="model.pb", external=False, weight_value=2):
-    weight = numpy_helper.from_array(np.full((2, 3), weight_value, dtype=np.float32), "weight")
+def _save_model_with_unnamed_output(
+    tmp_path, name="model.pb", external=False, weight_value=2, shape=(2, 3)
+):
+    weight = numpy_helper.from_array(np.full(shape, weight_value, dtype=np.float32), "weight")
     graph = helper.make_graph(
         [helper.make_node("Add", ["x", "weight"], ["y"])],
         "add",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(shape))],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
         initializer=[weight],
     )
@@ -214,6 +217,32 @@ def test_quantize_keeps_pb_source_and_static_output(tmp_path, monkeypatch):
     assert set(tmp_path.iterdir()) == {path, output}
 
 
+def test_quantize_cleans_loader_copy_when_preprocessing_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    path = _save_model(tmp_path, name="model.pb", opset=19)
+    source = path.read_bytes()
+    output = tmp_path / "result.onnx"
+
+    def fail_after_load(_):
+        raise RuntimeError("simulated preprocessing failure")
+
+    monkeypatch.setattr(quantize_module, "clear_stale_value_info", fail_after_load)
+    with pytest.raises(RuntimeError, match="simulated preprocessing failure"):
+        quantize_module.quantize(
+            str(path),
+            calibration_eps=["cpu"],
+            override_shapes="x:2x4",
+            output_path=str(output),
+            keep_intermediate_files=False,
+        )
+
+    assert path.read_bytes() == source
+    assert not output.exists()
+    assert not list(tmp_path.glob("modelopt_model_*"))
+    assert not list(tmp_path.glob("modelopt_infer_*"))
+
+
 @pytest.fixture
 def read_only_models(tmp_path, monkeypatch):
     models = tmp_path / "models"
@@ -336,6 +365,97 @@ def test_standalone_loader_retries_full_inference_write(tmp_path, monkeypatch):
     onnx.checker.check_model(saved)
 
 
+def test_standalone_loader_rejects_inference_without_local_functions(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    function = helper.make_function(
+        "custom.domain",
+        "IdentityFn",
+        ["X"],
+        ["Y"],
+        [helper.make_node("Identity", ["X"], ["Y"])],
+        [helper.make_opsetid("", 18)],
+    )
+    node = helper.make_node("IdentityFn", ["x"], ["y"], domain="custom.domain")
+    graph = helper.make_graph(
+        [node],
+        "with_function",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    source_model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.domain", 1)],
+        ir_version=10,
+    )
+    source_model.functions.extend([function])
+    source = tmp_path / "functions.onnx"
+    onnx.save(source_model, source)
+    source_snapshot = source.read_bytes()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "system"))
+    Path(trt_utils.tempfile.tempdir).mkdir()
+    attempts = []
+
+    def write_missing_function(src, dst, *args, **kwargs):
+        attempts.append(Path(dst))
+        if len(attempts) == 1:
+            incomplete = onnx.load(src)
+            incomplete.ClearField("functions")
+            onnx.save(incomplete, dst)
+        else:
+            onnx.save(source_model, dst)
+
+    monkeypatch.setattr(onnx.shape_inference, "infer_shapes_path", write_missing_function)
+    loaded, _, _, saved, _ = trt_utils.load_onnx_model(str(source))
+
+    assert len(attempts) == 2
+    assert len(loaded.functions) == len(source_model.functions) == 1
+    assert loaded.functions[0].name == "IdentityFn"
+    onnx.checker.check_model(saved)
+    assert source.read_bytes() == source_snapshot
+
+
+@pytest.mark.parametrize(
+    "storage_error",
+    tuple(dict.fromkeys((errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)))),
+    ids=lambda value: errno.errorcode.get(value, str(value)),
+)
+def test_standalone_loader_retries_model_save_with_external_weights(
+    tmp_path, monkeypatch, storage_error
+):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    models = tmp_path / "models"
+    models.mkdir()
+    system = tmp_path / "system"
+    system.mkdir()
+    source = _save_model_with_unnamed_output(models, external=True, shape=(32, 32))
+    source_snapshot = {path.name: path.read_bytes() for path in models.iterdir()}
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(system))
+    real_save = onnx_utils.save_onnx
+    attempts = []
+
+    def save(model, path, external):
+        path = Path(path)
+        attempts.append(path)
+        if path.parent.parent == models and len(attempts) == 1:
+            path.write_bytes(b"partial model")
+            Path(str(path) + "_data").write_bytes(b"partial weights")
+            raise OSError(storage_error, "preferred model volume full")
+        return real_save(model, str(path), external)
+
+    monkeypatch.setattr(onnx_utils, "save_onnx", save)
+    _, _, _, saved, _ = trt_utils.load_onnx_model(str(source), use_external_data_format=True)
+
+    assert [path.parent.parent for path in attempts] == [models, system]
+    assert Path(saved).parent.parent == system
+    assert {path.name: path.read_bytes() for path in models.iterdir()} == source_snapshot
+    assert Path(saved + "_data").stat().st_size >= 1024
+    onnx.checker.check_model(saved)
+    np.testing.assert_allclose(
+        numpy_helper.to_array(onnx.load(saved, load_external_data=True).graph.initializer[0]),
+        np.full((32, 32), 2, dtype=np.float32),
+    )
+
+
 def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path / "missing"))
@@ -349,7 +469,7 @@ def test_loader_can_infer_without_system_temp_storage(tmp_path, monkeypatch):
 
 def test_standalone_load_keeps_late_sibling_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
-    source = _save_model_with_unnamed_output(tmp_path)
+    source = _save_model_with_unnamed_output(tmp_path, shape=(32, 32))
     sibling = tmp_path / "model_inferred.onnx_data"
     real_save = onnx_utils.save_onnx
 
@@ -360,6 +480,14 @@ def test_standalone_load_keeps_late_sibling_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(onnx_utils, "save_onnx", save)
     _, _, _, saved, _ = trt_utils.load_onnx_model(str(source), use_external_data_format=True)
     assert sibling.read_bytes() == b"other weights"
+    generated_weights = Path(saved + "_data")
+    assert generated_weights.is_file()
+    assert generated_weights.stat().st_size >= 1024
+    reloaded = onnx.load(saved, load_external_data=True)
+    np.testing.assert_allclose(
+        numpy_helper.to_array(reloaded.graph.initializer[0]),
+        np.full((32, 32), 2, dtype=np.float32),
+    )
     onnx.checker.check_model(saved)
 
 
@@ -378,6 +506,49 @@ def test_file_backed_trt_inspection_uses_source_storage(
     parsed = Path(parser.parse_from_file.call_args.args[0])
     assert parsed.parent.parent == tmp_path
     assert not parsed.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "storage_error",
+    tuple(dict.fromkeys((errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)))),
+    ids=lambda value: errno.errorcode.get(value, str(value)),
+)
+def test_file_backed_trt_inspection_retries_save_on_full_volume(
+    tmp_path, monkeypatch, unavailable_tensorrt, storage_error
+):
+    source = _save_model_with_unnamed_output(tmp_path, shape=(32, 32))
+    model = onnx.load(source)
+    preferred = tmp_path / "preferred"
+    preferred.mkdir()
+    system = tmp_path / "system"
+    system.mkdir()
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(system))
+    monkeypatch.setattr(trt_utils, "_requires_file_backed_parse", lambda _: True)
+
+    unavailable_tensorrt.Builder.side_effect = None
+    network = unavailable_tensorrt.Builder.return_value.create_network.return_value
+    network.num_layers = 0
+    parser = unavailable_tensorrt.OnnxParser.return_value
+    parser.parse_from_file.return_value = True
+    real_save = onnx.save
+    attempts = []
+
+    def save(model_to_save, path, *args, **kwargs):
+        path = Path(path)
+        attempts.append(path)
+        if path.parent.parent == preferred and len(attempts) == 1:
+            path.write_bytes(b"partial model")
+            raise OSError(storage_error, "preferred TensorRT volume full")
+        return real_save(model_to_save, str(path), *args, **kwargs)
+
+    monkeypatch.setattr(trt_utils.onnx, "save", save)
+    trt_utils.get_custom_layers(model, [], temporary_dir=str(preferred))
+
+    assert [path.parent.parent for path in attempts] == [preferred, system]
+    assert parser.parse_from_file.call_count == 1
+    parsed = Path(parser.parse_from_file.call_args.args[0])
+    assert parsed.parent.parent == system
+    assert not list(preferred.glob("modelopt_trt_*/**/*"))
 
 
 def test_load_onnx_model_removes_generated_files_when_checker_fails(tmp_path, monkeypatch):
