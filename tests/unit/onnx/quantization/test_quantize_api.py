@@ -540,20 +540,27 @@ def test_quantize_keeps_an_output_reached_through_a_linked_directory(tmp_path):
     onnx.checker.check_model(str(models / "model_static.onnx"))
 
 
-def test_quantize_keeps_an_interleaved_output(monkeypatch, tmp_path):
-    """A concurrent job can publish at the old numbered path before cleanup."""
-    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+def _write_matmul_model(path, input_shape):
     graph = helper.make_graph(
         [helper.make_node("MatMul", ["x", "w"], ["y"])],
         "matmul",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, input_shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, input_shape)],
         initializer=[helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.5] * 64)],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10)
+    onnx.save(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10),
+        path,
+    )
+
+
+@pytest.mark.parametrize("keep_intermediate_files", [False, True])
+def test_quantize_keeps_an_interleaved_output(monkeypatch, tmp_path, keep_intermediate_files):
+    """A concurrent job can publish at the old numbered path before cleanup."""
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
     first, second = tmp_path / "first.pb", tmp_path / "second.pb"
-    onnx.save(model, first)
-    onnx.save(model, second)
+    _write_matmul_model(first, ["batch", 8])
+    _write_matmul_model(second, ["batch", 8])
     sibling = tmp_path / "first_static.onnx_data"
     sibling.write_bytes(b"user weights")
     first_output = tmp_path / "first.quant.onnx"
@@ -568,12 +575,56 @@ def test_quantize_keeps_an_interleaved_output(monkeypatch, tmp_path):
 
     monkeypatch.setattr(quantize_module, "save_onnx", publish)
     moq.quantize(
-        str(first), calibration_eps=["cpu"], override_shapes="x:2x8", output_path=str(first_output)
+        str(first),
+        calibration_eps=["cpu"],
+        override_shapes="x:2x8",
+        keep_intermediate_files=keep_intermediate_files,
+        output_path=str(first_output),
     )
 
     onnx.checker.check_model(str(first_output))
     onnx.checker.check_model(str(second_output))
     assert sibling.read_bytes() == b"user weights"
+
+
+def test_quantize_does_not_create_explicit_inferred_output_on_failure(monkeypatch, tmp_path):
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    source = tmp_path / "first.pb"
+    _write_matmul_model(source, ["batch", 8])
+    output = tmp_path / "first_inferred.onnx"
+
+    def fail_before_quantization(*args, **kwargs):
+        assert not output.exists()
+        raise RuntimeError("calibration setup failed")
+
+    monkeypatch.setattr(quantize_module, "validate_op_types_spelling", fail_before_quantization)
+    with pytest.raises(RuntimeError, match="calibration setup failed"):
+        moq.quantize(
+            str(source),
+            calibration_eps=["cpu"],
+            keep_intermediate_files=True,
+            output_path=str(output),
+        )
+
+    assert not output.exists()
+
+
+def test_quantize_keeps_conventional_inferred_copy(tmp_path):
+    source = tmp_path / "normal.pb"
+    output = tmp_path / "normal.quantized.onnx"
+    _write_matmul_model(source, [2, 8])
+
+    moq.quantize(
+        str(source),
+        calibration_eps=["cpu"],
+        keep_intermediate_files=True,
+        output_path=str(output),
+    )
+
+    inferred = tmp_path / "normal_inferred.onnx"
+    assert inferred.exists()
+    onnx.checker.check_model(str(inferred))
+    onnx.checker.check_model(str(output))
 
 
 @pytest.mark.parametrize(
