@@ -59,6 +59,7 @@ from modelopt.onnx.quantization.calib_utils import (
 from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
 from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
 from modelopt.onnx.quantization.graph_selection import (
+    _CalibrationFiles,
     find_nodes_from_mha_to_exclude,
     find_nodes_to_exclude,
     get_input_shapes,
@@ -824,6 +825,7 @@ def quantize(
                 scratch = tempfile.mkdtemp(prefix="modelopt_quantize_", dir=output_dir or os.curdir)
             except OSError:
                 scratch = tempfile.mkdtemp(prefix="modelopt_quantize_")
+            intermediate_generated_files = _CalibrationFiles(scratch)
         (
             onnx_path,
             onnx_model,
