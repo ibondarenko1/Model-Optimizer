@@ -815,7 +815,15 @@ def quantize(
     # Keep its files separate from the caller's output and other intermediates.
     loader_files: list[str] = []
     intermediate_generated_files: list[str] = []
+    scratch = None
     try:
+        # A second conversion can publish a final result under any conventional
+        # intermediate name. Do not put disposable copies in that namespace.
+        if not keep_intermediate_files:
+            try:
+                scratch = tempfile.mkdtemp(prefix="modelopt_quantize_", dir=output_dir or os.curdir)
+            except OSError:
+                scratch = tempfile.mkdtemp(prefix="modelopt_quantize_")
         (
             onnx_path,
             onnx_model,
@@ -829,7 +837,7 @@ def quantize(
         ) = _preprocess_onnx(
             onnx_path,
             use_external_data_format,
-            output_path,
+            os.path.join(scratch, os.path.basename(output_path)) if scratch else output_path,
             enable_shared_constants_duplication,
             trt_plugins,
             trt_plugins_precision,
@@ -1031,8 +1039,15 @@ def quantize(
             # Release disk space before publishing the result. Each producer
             # registers its own weights. Never infer a second sidecar name.
             for path in loader_files + intermediate_generated_files:
-                with contextlib.suppress(FileNotFoundError):
+                try:
                     os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    logger.warning("Failed to remove intermediate %s: %s", path, exc)
+            if scratch:
+                with contextlib.suppress(OSError):
+                    os.rmdir(scratch)
             if loader_files:
                 # Never remove unregistered files that arrived during calibration.
                 with contextlib.suppress(OSError):
