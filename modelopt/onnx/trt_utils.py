@@ -593,6 +593,17 @@ def _load_onnx_model(
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
                         shapes_overridden = True
 
+    # GraphSurgeon treats an initializer-backed input as a constant and drops its
+    # ValueInfo. Restore those inputs after export so callers can still override
+    # the initializer at runtime, preserving the original input order.
+    initializer_names = {initializer.name for initializer in onnx_model.graph.initializer}
+    original_input_order = [graph_input.name for graph_input in onnx_model.graph.input]
+    runtime_input_info = {
+        graph_input.name: copy.deepcopy(graph_input)
+        for graph_input in onnx_model.graph.input
+        if graph_input.name in initializer_names
+    }
+
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
@@ -626,17 +637,6 @@ def _load_onnx_model(
 
             # Infer types and shapes in the graph for ORT compatibility
             onnx_model = infer_types_shapes_tensorrt(onnx_model, trt_plugins or [], all_tensor_info)
-
-    # GraphSurgeon treats an initializer-backed input as a constant and drops its
-    # ValueInfo. Restore those inputs after export so callers can still override
-    # the initializer at runtime, preserving the original input order.
-    initializer_names = {initializer.name for initializer in onnx_model.graph.initializer}
-    original_input_order = [graph_input.name for graph_input in onnx_model.graph.input]
-    runtime_input_info = {
-        graph_input.name: copy.deepcopy(graph_input)
-        for graph_input in onnx_model.graph.input
-        if graph_input.name in initializer_names
-    }
 
     # Ensure nodes are topologically sorted
     graph = gs.import_onnx(onnx_model)
