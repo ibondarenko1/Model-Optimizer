@@ -528,10 +528,10 @@ def _check_publication_path(path: Path) -> None:
     """Reject direct and nested outputs that another conversion will delete."""
     targets = (path.parent, path.resolve().parent)
     for parent in {p for target in targets for p in (target, *target.parents)}:
-        if not parent.name.startswith(_WORKSPACE_PREFIX):
+        if parent.name != "files" or not parent.parent.name.startswith(_WORKSPACE_PREFIX):
             continue
-        lock = parent / _WORKSPACE_LOCK
-        if (parent / "files").is_dir() and lock.is_file():
+        lock = parent.parent / _WORKSPACE_LOCK
+        if lock.is_file():
             try:
                 with FileLock(lock, timeout=0):
                     pass  # An abandoned workspace has no active owner.
@@ -552,7 +552,8 @@ def _quantization_workspace(output_path: str, keep: bool) -> Iterator[str]:
     parent_dir = destination if os.access(destination, os.W_OK) else None
     try:
         root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=parent_dir))
-    except PermissionError:
+    except OSError:
+        # Directory quotas and a full output volume can also prevent allocation.
         if parent_dir is None:
             raise
         root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
