@@ -36,6 +36,7 @@ import errno
 import math
 import os
 import platform
+import sys
 import tempfile
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -274,23 +275,26 @@ def _preprocess_onnx(
         logger.info("Attempting to simplify model")
         try:
             model_simp = onnxslim.slim(onnx_model, skip_fusion_patterns=["FusionGemm"])
+        except Exception as e:
+            logger.warning(
+                f"Simplification of {onnx_path} failed with error: {e}. Will use the original model"
+            )
+        else:
             if model_simp:
-                onnx_model = model_simp
+                # Publish the new graph and its path together. A failed write
+                # must reach the staging retry, not the simplifier fallback.
                 onnx_path = save_intermediate_onnx(
-                    onnx_model,
+                    model_simp,
                     os.path.join(output_dir, f"{model_name}_simp.onnx"),
                     use_external_data_format,
                     intermediate_generated_files,
                 )
+                onnx_model = model_simp
                 logger.info(f"Simplified model was validated and saved in {onnx_path}")
             else:
                 logger.warning(
                     "Simplified ONNX model could not be validated. Will use the original model"
                 )
-        except Exception as e:
-            logger.warning(
-                f"Simplification of {onnx_path} failed with error: {e}. Will use the original model"
-            )
 
     # Check if data-dependent shape ops are present in the model
     graph = gs.import_onnx(onnx_model)
@@ -512,30 +516,35 @@ _WORKSPACE_PREFIX = "modelopt_quantize_"
 _WORKSPACE_LOCK = ".modelopt-quantization.lock"
 
 
-def _retain_intermediates(files: list[Path], destination: Path) -> bool:
-    """Link the completed set beside the output, or keep it together in its own directory."""
-    if any(os.path.lexists(destination / p.name) for p in files):
-        return False
-
-    linked = []
+def _report_path(message: str) -> None:
+    """Make an alternate location visible without turning a successful save into a failure."""
     try:
-        # Install the weights before models that reference them. Hard links are
-        # exclusive and never expose a partial copy, even if space runs out.
-        for src in sorted(files, key=lambda p: p.suffix == ".onnx"):
-            dst = destination / src.name
-            linked.append((src, dst))
-            os.link(src, dst)
-    except BaseException as exc:
-        # Roll back even on interruption. Only remove links that still point
-        # to our files, leaving the complete originals in the workspace.
-        for src, dst in reversed(linked):
-            with suppress(FileNotFoundError):
-                if src.samefile(dst):
-                    dst.unlink()
-        if not isinstance(exc, OSError):
-            raise
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+    except RuntimeWarning:
+        # The configured log level may suppress warnings too.
+        print(message, file=sys.stderr)
+
+
+def _retain_intermediates(files: list[Path], destination: Path) -> bool:
+    """Link self-contained models individually. Keep models with external weights together."""
+    if any(p.suffix != ".onnx" or os.path.lexists(destination / p.name) for p in files):
+        return False
+    try:
+        for src in files:
+            os.link(src, destination / src.name)
+    except OSError:
+        # A completed link is a usable model. Never unlink a shared name
+        # during rollback: another writer may already have replaced it.
         return False
     return True
+
+
+def _discard_intermediates(work: Path, generated: list[str]) -> None:
+    """Remove only registered files, preserving independent logs and checkpoints."""
+    for path in map(Path, generated):
+        if path.parent == work:
+            path.unlink(missing_ok=True)
+    generated.clear()
 
 
 def _resolve_model_parent(path: str) -> str:
@@ -571,14 +580,17 @@ def _quantization_workspace(
     destination = output.parent
     # The input and an existing output can be readable/writable even when
     # the output directory disallows creating siblings.
-    parent_dir = destination if not use_temp and os.access(destination, os.W_OK) else None
+    parent_dir = destination if os.access(destination, os.W_OK) else None
     try:
-        root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=parent_dir))
+        root = Path(
+            tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=None if use_temp else parent_dir)
+        )
     except OSError:
-        # Directory quotas and a full output volume can also prevent allocation.
         if parent_dir is None:
             raise
-        root = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
+        root = Path(
+            tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX, dir=parent_dir if use_temp else None)
+        )
 
     # Keep the lock outside the files it protects so cleanup finishes while
     # the lock is still held, including on Windows.
@@ -603,16 +615,10 @@ def _quantization_workspace(
                 raise
             else:
                 if not remove:
-                    warnings.warn(
-                        f"Retaining intermediate models in {work}", RuntimeWarning, stacklevel=3
-                    )
+                    _report_path(f"Retaining intermediate models in {work}")
             finally:
                 if remove:
-                    # Another process can place a checkpoint or log here. Only
-                    # the files registered by this conversion belong to it.
-                    for path in map(Path, generated):
-                        if path.parent == work:
-                            path.unlink(missing_ok=True)
+                    _discard_intermediates(work, generated)
                     with suppress(OSError):
                         work.rmdir()
     finally:
@@ -724,8 +730,11 @@ def quantize(
         use_external_data_format:
             If True, separate data path will be used to store the weights of the quantized model.
         keep_intermediate_files:
-            If True, retain intermediate files after conversion. On name collisions or
-            filesystems without hard links, a warning identifies the retained directory.
+            If True, retain intermediate files after conversion. Models with external weights stay together
+            in a private directory. A warning identifies this directory for sets, name
+            collisions, and filesystems without hard links. Retaining INT8 or FP8 files
+            needs space for both the staged model and the ORT copy beside the output.
+            Without retention, staging prefers the process temporary directory.
         output_path:
             Output filename to save the quantized ONNX model.
             If None, save beside the input with a .quant suffix. For a read-only input
@@ -878,10 +887,15 @@ def quantize(
         )
 
     if autotune:
+        # Keep the checked destinations stable if a calibration callback changes cwd.
         if autotune_output_dir is not None:
+            autotune_output_dir = str(Path(autotune_output_dir).absolute())
             _check_publication_path(Path(autotune_output_dir))
         if autotune_timing_cache:
+            autotune_timing_cache = str(Path(autotune_timing_cache).absolute())
             _check_publication_path(Path(autotune_timing_cache))
+        if autotune_state_file:
+            autotune_state_file = str(Path(autotune_state_file).absolute())
         state = autotune_state_file
         if state is None and autotune_output_dir is not None:
             state = os.path.join(autotune_output_dir, "autotuner_state.yaml")
@@ -912,12 +926,7 @@ def quantize(
         else:
             # This location must be discoverable even when INFO logging is off.
             output_path = os.path.join(tempfile.mkdtemp(prefix="modelopt_output_"), filename)
-            message = f"Input directory is read-only. Using output path {output_path}"
-            try:
-                warnings.warn(message, RuntimeWarning, stacklevel=2)
-            except RuntimeWarning:
-                # A strict warning filter must not prevent conversion.
-                logger.warning(message)
+            _report_path(f"Input directory is read-only. Using output path {output_path}")
     else:
         output_path = _resolve_model_parent(output_path)
         output_dir = os.path.dirname(output_path)
@@ -932,17 +941,17 @@ def quantize(
         and not autotune
     )
     with ExitStack() as active:
-        # Allocation can succeed on a volume without room for the model and
-        # its weights. Only retry staging, before calibration or publication.
-        for use_temp in (False, True):
-            try:
-                with ExitStack() as attempt:
-                    generated: list[str] = []
-                    work_dir = attempt.enter_context(
-                        _quantization_workspace(
-                            output_path, keep_intermediate_files, generated, use_temp=use_temp
-                        )
+        # Leave space on the output volume for the final model. Prefer that
+        # volume only when retaining intermediates beside the result.
+        for index, use_temp in enumerate((not keep_intermediate_files, keep_intermediate_files)):
+            with ExitStack() as attempt:
+                generated: list[str] = []
+                work_dir = attempt.enter_context(
+                    _quantization_workspace(
+                        output_path, keep_intermediate_files, generated, use_temp=use_temp
                     )
+                )
+                try:
                     prepared = _preprocess_onnx(
                         onnx_path,
                         use_external_data_format,
@@ -957,15 +966,18 @@ def quantize(
                         allow_cpu_fallback=allow_cpu_fallback,
                         intermediate_generated_files=generated,
                     )
-                    active.enter_context(attempt.pop_all())
+                except OSError as exc:
+                    if index or exc.errno not in (
+                        errno.ENOSPC,
+                        getattr(errno, "EDQUOT", errno.ENOSPC),
+                    ):
+                        raise
+                    # An abandoned attempt is not a retained result. Never replay calibration.
+                    _discard_intermediates(Path(work_dir), generated)
+                    logger.warning("Insufficient staging space. Retrying on alternate storage.")
+                    continue
+                active.enter_context(attempt.pop_all())
                 break
-            except OSError as exc:
-                if use_temp or exc.errno not in (
-                    errno.ENOSPC,
-                    getattr(errno, "EDQUOT", errno.ENOSPC),
-                ):
-                    raise
-                logger.warning("Insufficient staging space. Retrying in temporary storage.")
 
         (
             onnx_path,
