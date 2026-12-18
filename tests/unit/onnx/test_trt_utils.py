@@ -132,6 +132,50 @@ def test_load_onnx_model_keeps_pb_source(tmp_path, monkeypatch, override_shapes,
     assert source.graph.input[0].type.tensor_type.shape.dim[0].dim_param == "batch"
 
 
+@pytest.mark.parametrize(
+    ("name", "override_shapes", "ir_version", "existing"),
+    [
+        ("model.onnx", "x:2x4", 10, "model_static.onnx"),
+        ("model.pb", "x:2x4", 10, "model_static.onnx_data"),
+        (
+            "model.pb",
+            None,
+            trt_utils.MAX_IR_VERSION + 1,
+            f"model_ir{trt_utils.MAX_IR_VERSION}.onnx",
+        ),
+    ],
+)
+def test_load_onnx_model_keeps_existing_files(
+    tmp_path, monkeypatch, name, override_shapes, ir_version, existing
+):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    path = _save_model(tmp_path, name=name, ir_version=ir_version)
+    (tmp_path / existing).write_bytes(b"user file")
+    intermediates = []
+
+    *_, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), override_shapes=override_shapes, intermediate_generated_files=intermediates
+    )
+
+    assert (tmp_path / existing).read_bytes() == b"user file"
+    assert intermediates == [loaded_path]
+    assert loaded_path != str(tmp_path / existing.removesuffix("_data"))
+    onnx.checker.check_model(loaded_path)
+
+
+def test_quantize_keeps_pb_source_and_static_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    path = _save_model(tmp_path, name="model.pb", opset=19)
+    source = path.read_bytes()
+    output = tmp_path / "model_static.onnx"
+
+    quantize(str(path), calibration_eps=["cpu"], override_shapes="x:2x4", output_path=str(output))
+
+    assert path.read_bytes() == source
+    onnx.checker.check_model(str(output))
+    assert set(tmp_path.iterdir()) == {path, output}
+
+
 def test_cpu_fallback_allows_simplified_layer_norm(tmp_path, unavailable_tensorrt):
     # ModelOpt registers default-domain SimplifiedLayerNormalization, which ORT runs on CPU.
     gamma = numpy_helper.from_array(np.ones((4,), dtype=np.float32), "gamma")

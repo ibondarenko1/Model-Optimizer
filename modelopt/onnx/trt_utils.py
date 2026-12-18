@@ -32,7 +32,7 @@ from modelopt.onnx.utils import (
     get_tensor_by_name,
     parse_shapes_spec,
     register_simplified_layer_norm_schema,
-    save_onnx,
+    save_intermediate_onnx,
 )
 
 try:
@@ -404,11 +404,18 @@ def _load_onnx_model(
     # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
     register_simplified_layer_norm_schema()
 
-    # Infer shapes
-    onnx.shape_inference.infer_shapes_path(onnx_path)
+    # With no destination, infer_shapes_path rewrites the input. Keep the inferred
+    # copy beside it so relative paths to external weights still resolve.
+    with tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(onnx_path), suffix=".onnx", delete=False
+    ) as tmp:
+        inferred_path = tmp.name
+    try:
+        onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
+        onnx_model = onnx.load(inferred_path, load_external_data=True)
+    finally:
+        os.remove(inferred_path)
 
-    # Load the model and weights
-    onnx_model = onnx.load(onnx_path, load_external_data=True)
     if not use_external_data_format:
         try:
             model_size = onnx_model.ByteSize()
@@ -446,10 +453,12 @@ def _load_onnx_model(
                     if not d.dim_value:
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
 
-            static_shaped_onnx_path = os.path.splitext(onnx_path)[0] + "_static.onnx"
-            save_onnx(onnx_model, static_shaped_onnx_path, use_external_data_format)
-            if intermediate_generated_files is not None:
-                intermediate_generated_files.append(static_shaped_onnx_path)
+            static_shaped_onnx_path = save_intermediate_onnx(
+                onnx_model,
+                os.path.splitext(onnx_path)[0] + "_static.onnx",
+                use_external_data_format,
+                intermediate_generated_files,
+            )
 
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
@@ -488,12 +497,12 @@ def _load_onnx_model(
     ir_version_onnx_path = None
     if onnx_model.ir_version > MAX_IR_VERSION:
         onnx_model.ir_version = MAX_IR_VERSION
-        ir_version_onnx_path = (
-            os.path.splitext(static_shaped_onnx_path or onnx_path)[0] + f"_ir{MAX_IR_VERSION}.onnx"
+        ir_version_onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.splitext(static_shaped_onnx_path or onnx_path)[0] + f"_ir{MAX_IR_VERSION}.onnx",
+            use_external_data_format,
+            intermediate_generated_files,
         )
-        save_onnx(onnx_model, ir_version_onnx_path, use_external_data_format)
-        if intermediate_generated_files is not None:
-            intermediate_generated_files.append(ir_version_onnx_path)
 
     # Check that the model is valid
     if use_external_data_format:
