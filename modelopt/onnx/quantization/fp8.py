@@ -167,6 +167,7 @@ def quantize(
     opset: int | None = None,
     autotune: bool = False,
     input_shapes_profile: Sequence[dict[str, str]] | None = None,
+    intermediate_dir: str | None = None,
     **kwargs,
 ) -> onnx.ModelProto:
     """Applies FP8 GEMM only quantization to an ONNX file.
@@ -275,7 +276,7 @@ def quantize(
         logger.debug("Disabled weight adjustment for INT32 bias in QDQ quantization")
 
         # Create a temp file for intermediate model
-        tmp_onnx_file, tmp_onnx_path = tempfile.mkstemp(suffix=".onnx")
+        tmp_onnx_file, tmp_onnx_path = tempfile.mkstemp(suffix=".onnx", dir=intermediate_dir)
         os.close(tmp_onnx_file)
         logger.debug(f"Created temporary file for intermediate model: {tmp_onnx_path}")
 

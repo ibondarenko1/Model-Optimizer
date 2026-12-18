@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -22,6 +24,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from modelopt.onnx import trt_utils
+from modelopt.onnx import utils as onnx_utils
 from modelopt.onnx.quantization import ort_utils, quantize
 
 
@@ -77,6 +80,19 @@ def _save_model(
         location="weights.data",
         size_threshold=0,
     )
+    return path
+
+
+def _save_model_with_unnamed_output(tmp_path, name="model.pb"):
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "identity",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
+    path = tmp_path / name
+    onnx.save(model, path)
     return path
 
 
@@ -174,6 +190,88 @@ def test_quantize_keeps_pb_source_and_static_output(tmp_path, monkeypatch):
     assert path.read_bytes() == source
     onnx.checker.check_model(str(output))
     assert set(tmp_path.iterdir()) == {path, output}
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_load_onnx_model_preserves_inferred_shapes_without_sibling_write(
+    tmp_path, monkeypatch, external
+):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    models = tmp_path / "models"
+    models.mkdir()
+    path = _save_model_with_unnamed_output(models)
+    source = path.read_bytes()
+    access = trt_utils.os.access
+
+    def read_only_models(directory, mode, **kwargs):
+        if mode == trt_utils.os.W_OK and Path(directory) == models:
+            return False
+        return access(directory, mode, **kwargs)
+
+    monkeypatch.setattr(trt_utils.os, "access", read_only_models)
+    monkeypatch.setattr(trt_utils.tempfile, "tempdir", str(tmp_path))
+    intermediates = []
+    loaded, _, _, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), use_external_data_format=external, intermediate_generated_files=intermediates
+    )
+
+    assert path.read_bytes() == source
+    assert list(models.iterdir()) == [path]
+    assert loaded_path in intermediates
+    onnx.checker.check_model(loaded_path)
+    for model in (loaded, onnx.load(loaded_path)):
+        assert [d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim] == [2, 3]
+
+
+def test_quantize_refuses_to_publish_inside_another_run(tmp_path, monkeypatch):
+    module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    source = _save_model(tmp_path, opset=19)
+    original = source.read_bytes()
+    intermediates = []
+
+    def publish_inside_workspace(model_path, *_):
+        intermediates.append(Path(model_path))
+        assert Path(model_path).parent != tmp_path
+        quantize(str(source), calibration_eps=["cpu"], output_path=model_path)
+
+    monkeypatch.setattr(module, "validate_op_types_spelling", publish_inside_workspace)
+    with pytest.raises(ValueError, match="workspace"):
+        quantize(str(source), calibration_eps=["cpu"])
+
+    assert source.read_bytes() == original
+    assert len(intermediates) == 1
+    assert not intermediates[0].parent.exists()
+
+
+def test_save_intermediate_onnx_removes_partial_files_on_failure(tmp_path, monkeypatch):
+    """A failed save must release its claim and preserve neighboring user files."""
+    model = onnx.load(_save_model(tmp_path))
+    preferred = tmp_path / "model_static.onnx"
+    preferred_sidecar = Path(str(preferred) + "_data")
+    preferred_sidecar.write_bytes(b"user weights")
+    preserved_sibling = tmp_path / "model_static_2.onnx"
+    preserved_sibling.write_bytes(b"user model")
+    intermediate_files = []
+
+    def write_partial_model(model, path, save_as_external_data=False):
+        Path(path).write_bytes(b"partial model")
+        if save_as_external_data:
+            Path(str(path) + "_data").write_bytes(b"partial weights")
+        raise OSError("simulated save failure")
+
+    monkeypatch.setattr(onnx_utils, "save_onnx", write_partial_model)
+    with pytest.raises(OSError, match="simulated save failure"):
+        onnx_utils.save_intermediate_onnx(
+            model, str(preferred), save_as_external_data=True, intermediate_files=intermediate_files
+        )
+
+    failed_path = tmp_path / "model_static_1.onnx"
+    assert not failed_path.exists()
+    assert not Path(str(failed_path) + "_data").exists()
+    assert preferred_sidecar.read_bytes() == b"user weights"
+    assert preserved_sibling.read_bytes() == b"user model"
+    assert intermediate_files == []
 
 
 def test_cpu_fallback_allows_simplified_layer_norm(tmp_path, unavailable_tensorrt):
@@ -375,16 +473,16 @@ def test_load_onnx_model_with_unnamed_dimension(tmp_path, monkeypatch, filename,
 
     assert path.read_bytes() == source
 
-    batch, features = loaded.graph.input[0].type.tensor_type.shape.dim
-    if override_shapes is None:
-        assert batch.WhichOneof("value") is None
-        assert loaded_path == str(path)
-        assert not intermediates
-    else:
-        assert batch.dim_value == 4
-        assert loaded_path != str(path)
+    assert str(path) not in intermediates
+    if loaded_path != str(path):
         assert intermediates == [loaded_path]
-    assert features.dim_value == 3
+    for result in (loaded, onnx.load(loaded_path)):
+        batch, features = result.graph.input[0].type.tensor_type.shape.dim
+        if override_shapes is None:
+            assert batch.WhichOneof("value") is None
+        else:
+            assert batch.dim_value == 4
+        assert features.dim_value == 3
 
 
 def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):
