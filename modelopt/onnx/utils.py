@@ -943,9 +943,9 @@ def save_intermediate_onnx(
                 pass
         n += 1
         path = f"{stem}_{n}{ext}"
+    save_onnx(model, path, save_as_external_data)
     if intermediate_files is not None:
         intermediate_files.append(path)
-    save_onnx(model, path, save_as_external_data)
     return path
 
 

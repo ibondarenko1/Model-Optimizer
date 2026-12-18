@@ -1021,16 +1021,16 @@ def quantize(
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
+        # The output may share a name with an intermediate model or its external weights.
+        outputs = [output_path]
+        if use_external_data_format:
+            outputs.append(f"{output_path}_data")
         for file in intermediate_generated_files:
             paths = [file, file + "_data"] if use_external_data_format else [file]
-            # The quantized model, with its weights, can be saved under an intermediate's name,
-            # also through another spelling of its directory.
-            if os.path.exists(output_path) and any(
-                os.path.exists(p) and os.path.samefile(p, output_path) for p in paths
-            ):
-                continue
             for path in paths:
-                if os.path.exists(path):
+                if os.path.exists(path) and not any(
+                    os.path.exists(out) and os.path.samefile(path, out) for out in outputs
+                ):
                     os.remove(path)
 
     # Check if the quantized model is valid

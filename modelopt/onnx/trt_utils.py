@@ -404,11 +404,18 @@ def _load_onnx_model(
     # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
     register_simplified_layer_norm_schema()
 
-    # Infer shapes
-    onnx.shape_inference.infer_shapes_path(onnx_path)
+    # With no destination, infer_shapes_path rewrites the input. Keep the inferred
+    # copy beside it so relative paths to external weights still resolve.
+    with tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(onnx_path), suffix=".onnx", delete=False
+    ) as tmp:
+        inferred_path = tmp.name
+    try:
+        onnx.shape_inference.infer_shapes_path(onnx_path, inferred_path)
+        onnx_model = onnx.load(inferred_path, load_external_data=True)
+    finally:
+        os.remove(inferred_path)
 
-    # Load the model and weights
-    onnx_model = onnx.load(onnx_path, load_external_data=True)
     if not use_external_data_format:
         try:
             model_size = onnx_model.ByteSize()
